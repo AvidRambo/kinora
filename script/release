@@ -11,23 +11,27 @@ git fetch -q origin
 [ -f backend.env ] || { echo "No backend.env: run script/backend-from-nuvio." >&2; exit 1; }
 
 script/bundle
-zip="target/Kinora-$version-macos-arm64.zip"
-rm -f "$zip" "$zip.sha256"
-ditto -c -k --sequesterRsrc --keepParent target/Kinora.app "$zip"
-(cd target && shasum -a 256 "$(basename "$zip")" > "$(basename "$zip").sha256")
 minos=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" target/Kinora.app/Contents/Info.plist)
+dmg="target/Kinora-$version.dmg"
+script/dmg target/Kinora.app "$dmg"
+(cd target && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
 
-gh release create "$tag" "$zip" "$zip.sha256" --target "$(git rev-parse HEAD)" --title "Kinora $version" --notes "$(cat <<NOTES
-Kinora $version for Macs with Apple silicon, macOS $minos or later. Everything it needs is inside the app.
+# The notes go through a file: written inline, a bracket in them would end the shell's own.
+notes=$(mktemp)
+trap 'rm -f "$notes"' EXIT
+cat > "$notes" <<'NOTES'
+Kinora __VERSION__ for Macs with Apple silicon, macOS __MINOS__ or later. Everything it needs is inside the app.
 
 **Install**
-1. Download **$(basename "$zip")**, open it, and drag **Kinora** to Applications.
-2. The first time, macOS says it can't verify the app (it isn't signed with an Apple Developer ID yet). Click **Done**, open **System Settings → Privacy & Security**, and click **Open Anyway** next to Kinora. Or in Terminal: \`xattr -dr com.apple.quarantine /Applications/Kinora.app\`
-3. Sign in to your Nuvio account with the code shown (approve it at nuvio.tv/link), or with email and password.
+1. Download **Kinora-__VERSION__.dmg** and open it. In the window that opens, drag **Kinora** onto **Applications**.
+2. The first time you open Kinora, macOS says it can't verify it: Kinora isn't signed with an Apple Developer ID yet. Click **Done**, then open **System Settings → Privacy & Security** and click **Open Anyway** next to Kinora. (Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Kinora.app`)
+3. Sign in to your Nuvio account with the code Kinora shows (approve it at nuvio.tv/link), or with your email and password.
 
-Trailers fetch yt-dlp the first time one plays, checked against its published checksum.
+Trailers download yt-dlp the first time one plays, checked against its published checksum.
 
 Unofficial: not made by or affiliated with the Nuvio team.
 NOTES
-)"
+sed -i '' -e "s/__VERSION__/$version/g" -e "s/__MINOS__/$minos/g" "$notes"
+
+gh release create "$tag" "$dmg" "$dmg.sha256" --target "$(git rev-parse HEAD)" --title "Kinora $version" --notes-file "$notes"
 echo "Released $tag"

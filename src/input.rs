@@ -655,6 +655,8 @@ impl Element for TextElement {
 pub enum InputEvent {
     Changed,
     Submit,
+    /// Escape: whoever holds the field decides (the search box lets go of the keyboard).
+    Dismiss,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -714,7 +716,11 @@ impl TextInput {
         cx.emit(InputEvent::Submit);
     }
 
-    fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+    fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(InputEvent::Dismiss);
+    }
+
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.content.is_empty() {
             self.reset(window, cx);
             cx.emit(InputEvent::Changed);

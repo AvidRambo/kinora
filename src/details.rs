@@ -2,6 +2,7 @@
 //! the addons offer for it, arriving addon by addon.
 
 use gpui::{
+    AnimationExt as _,
     AnyElement, Context, Entity, EventEmitter, FontWeight, ImageSource, ObjectFit, ScrollHandle, Window, div, img,
     linear_color_stop, linear_gradient, prelude::*, px,
 };
@@ -55,6 +56,11 @@ pub struct Details {
     limit: usize,
     generation: u64,
     trailer_note: Option<String>,
+    quality_menu: bool,
+    /// Opened with "Start from beginning": Play starts at 0 whatever the saved progress.
+    pub start_over: bool,
+    /// The streams are being fetched ahead already: they are taken from the store when they arrive.
+    waiting_for_prefetch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -117,6 +123,9 @@ impl Details {
                 limit: PAGE,
                 generation: 0,
                 trailer_note: None,
+                quality_menu: false,
+                start_over: false,
+                waiting_for_prefetch: false,
             };
         this.load(cx);
         this
@@ -131,26 +140,13 @@ impl Details {
         let kind = self.kind();
         let id = self.preview.id.clone();
 
-        // The first addon that describes this id, in the account's order.
-        let meta_from: Vec<Addon> = addons.iter().filter(|a| a.serves("meta", &kind, &id)).cloned().collect();
-        let (k, i) = (kind.clone(), id.clone());
-        let meta = cx.background_spawn(async move {
-            for addon in meta_from {
-                if let Ok(Some(meta)) = addon.meta(&k, &i) {
-                    return Some(meta);
-                }
-            }
-            None
-        });
-        cx.spawn(async move |this, cx| {
-            let meta = meta.await;
-            let _ = this.update(cx, |this, cx| {
-                this.meta = meta;
-                cx.notify();
-            });
-        })
-        .detach();
-
+        // Details fetched ahead (the poster was rested on) are here already; otherwise they are asked for now and
+        // arrive through the store.
+        self.meta = self.store.read(cx).meta(&id).cloned();
+        if self.meta.is_none() {
+            let (i, k) = (id.clone(), kind.clone());
+            self.store.update(cx, |s, cx| s.prefetch_meta(&i, &k, cx));
+        }
         self.load_streams(cx);
 
         let subtitle_addons: Vec<Addon> = addons.iter().filter(|a| a.serves("subtitles", &kind, &id)).cloned().collect();
@@ -166,11 +162,31 @@ impl Details {
 
     /// Every addon's streams, asked again (the refresh button asks here too).
     fn load_streams(&mut self, cx: &mut Context<Self>) {
+        self.load_streams_now(false, cx);
+    }
+
+    /// The streams: kept ones when fresh, a fetch ahead's when one is under way, otherwise every addon at once,
+    /// each shown as it answers. `again` (the refresh button) always asks the addons.
+    fn load_streams_now(&mut self, again: bool, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
         self.groups.clear();
+        self.waiting_for_prefetch = false;
+        let id = self.preview.id.clone();
+        if !again {
+            if let Some(groups) = self.store.read(cx).fresh_streams(&id).cloned() {
+                self.adopt(groups);
+                cx.notify();
+                return;
+            }
+            if self.store.read(cx).prefetching_streams(&id) {
+                self.waiting_for_prefetch = true;
+                cx.notify();
+                return;
+            }
+        }
         let addons: Vec<Addon> = self.store.read(cx).addons.clone();
-        let (kind, id) = (self.kind(), self.preview.id.clone());
+        let kind = self.kind();
         for addon in addons.iter().filter(|a| a.serves("stream", &kind, &id)) {
             let index = self.groups.len();
             self.groups.push(Group { addon: addon.manifest.name.clone(), expanded: false, streams: Vec::new(), loading: true, error: None });
@@ -188,12 +204,29 @@ impl Details {
                         Ok(streams) => group.streams = streams.into_iter().filter(Stream::is_playable).collect(),
                         Err(error) => group.error = Some(format!("{error:#}")),
                     }
+                    if this.groups.iter().all(|g| !g.loading) {
+                        let kept: Vec<crate::store::StreamGroup> = this
+                            .groups
+                            .iter()
+                            .map(|g| crate::store::StreamGroup { addon: g.addon.clone(), streams: g.streams.clone(), error: g.error.clone() })
+                            .collect();
+                        let id = this.preview.id.clone();
+                        this.store.update(cx, |s, _| s.keep_streams(&id, kept));
+                    }
                     cx.notify();
                 });
             })
             .detach();
         }
         cx.notify();
+    }
+
+    fn adopt(&mut self, groups: Vec<crate::store::StreamGroup>) {
+        self.groups = groups
+            .into_iter()
+            .map(|g| Group { addon: g.addon, expanded: false, streams: g.streams, loading: false, error: g.error })
+            .collect();
+        self.waiting_for_prefetch = false;
     }
 
     fn filter_addon(&mut self, addon: Option<usize>, cx: &mut Context<Self>) {
@@ -212,14 +245,14 @@ impl Details {
         let chip = |id: (&'static str, usize), label: String, on: bool| {
             div()
                 .id(id)
-                .h(px(40.))
-                .px(px(18.))
+                .h(px(32.))
+                .px(px(12.))
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .rounded(px(14.))
+                .gap(px(6.))
+                .rounded(px(10.))
                 .cursor_pointer()
-                .text_size(px(14.))
+                .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(on, |d| d.bg(ACCENT).text_color(ON_ACCENT))
                 .when(!on, |d| d.bg(CHIP).text_color(TEXT).hover(|s| s.bg(CHIP_HOVER)))
@@ -230,7 +263,7 @@ impl Details {
         let mut addons: Vec<AnyElement> = vec![
             div()
                 .id("refresh-streams")
-                .size(px(40.))
+                .size(px(32.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -239,7 +272,7 @@ impl Details {
                 .hover(|s| s.bg(CHIP_HOVER))
                 .cursor_pointer()
                 .child(ui::icon("forward", 17., TEXT))
-                .on_click(cx.listener(|this, _, _, cx| this.load_streams(cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.load_streams_now(true, cx)))
                 .into_any_element(),
             chip(("addon-filter", 0), format!("All  {total}"), self.addon_filter.is_none())
                 .on_click(cx.listener(|this, _, _, cx| this.filter_addon(None, cx)))
@@ -260,31 +293,77 @@ impl Details {
             .into_iter()
             .filter(|q| self.groups.iter().any(|g| g.streams.iter().any(|s| Quality::of(s) == Some(*q))))
             .collect();
-        let qualities: Vec<AnyElement> = if present.len() > 1 {
-            std::iter::once(
-                chip(("quality-filter", 0), "Any quality".into(), self.quality.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.filter_quality(None, cx)))
-                    .into_any_element(),
-            )
-            .chain(present.into_iter().enumerate().map(|(i, q)| {
-                chip(("quality-filter", i + 1), q.label().into(), self.quality == Some(q))
-                    .on_click(cx.listener(move |this, _, _, cx| this.filter_quality(Some(q), cx)))
-                    .into_any_element()
-            }))
-            .collect()
-        } else {
-            Vec::new()
-        };
+        // Quality is a dropdown: rarely changed, so it takes one chip, not a row.
+        if present.len() > 1 || self.quality.is_some() {
+            let label = self.quality.map(|q| q.label().to_string()).unwrap_or_else(|| "Any quality".into());
+            let open = self.quality_menu;
+            let mut choices: Vec<gpui::SharedString> = vec!["Any quality".into()];
+            choices.extend(present.iter().map(|q| gpui::SharedString::from(q.label())));
+            let chosen = match self.quality {
+                None => Some(0),
+                Some(q) => present.iter().position(|p| *p == q).map(|i| i + 1),
+            };
+            let entity = cx.entity().downgrade();
+            let close_entity = entity.clone();
+            let dropdown = div()
+                .relative()
+                .child(
+                    div()
+                        .id("quality-filter")
+                        .h(px(32.))
+                        .pl(px(12.))
+                        .pr(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .rounded(px(10.))
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(self.quality.is_some(), |d| d.bg(ACCENT).text_color(ON_ACCENT))
+                        .when(self.quality.is_none(), |d| d.bg(CHIP).text_color(TEXT).hover(|s| s.bg(CHIP_HOVER)))
+                        .child(label)
+                        .child(ui::icon("down", 14., if self.quality.is_some() { ON_ACCENT } else { TEXT2 }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.quality_menu = !this.quality_menu;
+                            cx.notify();
+                        })),
+                )
+                .when(open, |d| {
+                    d.child(ui::menu(
+                        "quality-menu",
+                        choices,
+                        chosen,
+                        move |i, _, cx| {
+                            if let Some(e) = entity.upgrade() {
+                                let quality = if i == 0 { None } else { present.get(i - 1).copied() };
+                                e.update(cx, |this, cx| {
+                                    this.quality_menu = false;
+                                    this.filter_quality(quality, cx);
+                                });
+                            }
+                        },
+                        move |_, cx| {
+                            if let Some(e) = close_entity.upgrade() {
+                                e.update(cx, |this, cx| {
+                                    this.quality_menu = false;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ))
+                });
+            addons.insert(1, dropdown.into_any_element());
+        }
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .child(div().flex().flex_wrap().gap(px(10.)).children(addons))
-            .when(!qualities.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(8.)).children(qualities)))
+            .gap(px(8.))
+            .child(div().flex().flex_wrap().gap(px(6.)).children(addons))
             .into_any_element()
     }
 
-    fn title(&self) -> String {
+    pub fn title(&self) -> String {
         self.meta.as_ref().map(|m| m.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| self.preview.name.clone())
     }
 
@@ -308,7 +387,7 @@ impl Details {
     }
 
     fn play(&mut self, stream: Stream, cx: &mut Context<Self>) {
-        let start_ms = self.store.read(cx).progress_of(&self.preview.id).map(|p| p.position).unwrap_or(0);
+        let start_ms = if self.start_over { 0 } else { self.store.read(cx).progress_of(&self.preview.id).map(|p| p.position).unwrap_or(0) };
         // Starting playback keeps it in the library, as Nuvio does, so Continue Watching has its artwork.
         if !self.store.read(cx).in_library(&self.preview.id) {
             let item = self.library_item();
@@ -401,7 +480,7 @@ impl Details {
                             .border_2()
                             .border_color(gpui::transparent_black())
                             .hover(|s| s.border_color(ACCENT))
-                            .when_some(thumb, |d, image| d.child(img(ImageSource::Render(image)).size_full().object_fit(ObjectFit::Cover)))
+                            .when_some(thumb, |d, image| d.child(img(ImageSource::Render(image)).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover)))
                             .child(
                                 div().absolute().inset_0().flex().items_center().justify_center().child(
                                     div().size(px(52.)).rounded_full().bg(SCRIM).flex().items_center().justify_center().child(ui::icon("play", 22., TEXT)),
@@ -436,36 +515,52 @@ impl Details {
             .id(("stream", group * 100_000 + index))
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .px(px(20.))
-            .py(px(16.))
-            .rounded(px(16.))
+            .gap(px(2.))
+            .px(px(14.))
+            .py(px(11.))
+            .rounded(px(12.))
             .bg(CHIP)
             .hover(|s| s.bg(CHIP_HOVER))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.play(stream.clone(), cx)))
             .children(name.lines().filter(|l| !l.trim().is_empty()).map(|line| {
-                div().text_size(px(16.)).line_height(px(22.)).font_weight(FontWeight::BOLD).text_color(TEXT).child(line.trim().to_string())
+                div().text_size(px(14.)).line_height(px(19.)).font_weight(FontWeight::BOLD).text_color(TEXT).child(line.trim().to_string())
             }))
             .children(details.lines().filter(|l| !l.trim().is_empty()).map(|line| {
-                div().text_size(px(14.)).line_height(px(21.)).text_color(TEXT2).child(line.trim().to_string())
+                div().text_size(px(12.5)).line_height(px(18.)).text_color(TEXT2).child(line.trim().to_string())
             }))
+            .with_animation(("stream-in", group * 100_000 + index), fade(200), |e, d| e.opacity(d))
             .into_any_element()
     }
 }
 
 impl Render for Details {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.meta.is_none() {
+            self.meta = self.store.read(cx).meta(&self.preview.id).cloned();
+        }
+        if self.waiting_for_prefetch
+            && let Some(groups) = self.store.read(cx).fresh_streams(&self.preview.id).cloned()
+        {
+            self.adopt(groups);
+        }
         let width = f32::from(window.viewport_size().width);
         let scale = window.scale_factor();
         let meta = self.meta.clone();
         let backdrop_url = meta.as_ref().and_then(|m| m.background.clone()).or_else(|| self.preview.background.clone());
-        let backdrop = backdrop_url.and_then(|u| images::get(&u, (width * scale).min(2560.) as u32, cx));
-        let logo = meta.as_ref().and_then(|m| m.logo.clone()).and_then(|u| images::get(&u, (420. * scale) as u32, cx));
+        let backdrop_key = backdrop_url.clone().unwrap_or_default();
+        let backdrop = backdrop_url.and_then(|u| images::get(&u, crate::store::BACKDROP_WIDTH, cx));
+        let logo_url = meta.as_ref().and_then(|m| m.logo.clone());
+        let logo = logo_url.clone().and_then(|u| images::get(&u, crate::store::LOGO_WIDTH, cx));
+        let _ = scale;
         let id = self.preview.id.clone();
-        let (watched, progress, in_library) = {
+        if let Some(m) = &meta {
+            let rating = m.imdb_rating.clone();
+            self.store.update(cx, |s, _| s.note_rating(&m.id, rating.as_deref()));
+        }
+        let (watched, progress, in_library, rating) = {
             let s = self.store.read(cx);
-            (s.is_watched(&id), s.progress_of(&id).cloned(), s.in_library(&id))
+            (s.is_watched(&id), s.progress_of(&id).cloned(), s.in_library(&id), s.rating(&id))
         };
 
         let mut facts: Vec<String> = Vec::new();
@@ -475,9 +570,6 @@ impl Render for Details {
         if let Some(runtime) = meta.as_ref().and_then(|m| m.runtime.clone()) {
             facts.push(runtime);
         }
-        if let Some(rating) = meta.as_ref().and_then(|m| m.imdb_rating.clone()) {
-            facts.push(format!("IMDb {rating}"));
-        }
         if let Some(m) = &meta
             && !m.genres.is_empty()
         {
@@ -485,21 +577,21 @@ impl Render for Details {
         }
 
         let play_label = match &progress {
+            _ if self.start_over => "Play from the beginning".to_string(),
             Some(p) if p.position > 0 => format!("Resume from {}", clock(p.position / 1000)),
             _ => "Play".into(),
         };
         let first = self.first_stream();
         let title = self.title();
         let kind = self.kind();
-
         let filters = self.filter_chips(cx);
         let trailer_row = self.trailer_row(window, cx);
         let first_trailer = self.trailers().into_iter().next();
         let quality = self.quality;
         let wanted = |s: &Stream| quality.is_none_or(|q| Quality::of(s) == Some(q));
+
         let mut streams: Vec<AnyElement> = Vec::new();
         match self.addon_filter {
-            // One addon: its streams, a page at a time.
             Some(gi) if gi < self.groups.len() => {
                 let group = &self.groups[gi];
                 let matching: Vec<(usize, &Stream)> = group.streams.iter().enumerate().filter(|(_, s)| wanted(s)).collect();
@@ -518,7 +610,6 @@ impl Render for Details {
                     );
                 }
             }
-            // All addons: the best few of each, under its name, and a way into the rest.
             _ => {
                 for (gi, group) in self.groups.iter().enumerate() {
                     let matching: Vec<(usize, &Stream)> = group.streams.iter().enumerate().filter(|(_, s)| wanted(s)).collect();
@@ -526,14 +617,7 @@ impl Render for Details {
                         continue;
                     }
                     streams.push(
-                        div()
-                            .pt(px(14.))
-                            .pb(px(2.))
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(TEXT)
-                            .child(group.addon.clone())
-                            .into_any_element(),
+                        div().pt(px(10.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT3).child(group.addon.to_uppercase()).into_any_element(),
                     );
                     let count = matching.len();
                     for (si, s) in matching.into_iter().take(SHOWN) {
@@ -549,119 +633,224 @@ impl Render for Details {
                 }
             }
         }
+        let no_streams = !self.waiting_for_prefetch && self.groups.iter().all(|g| !g.loading && g.streams.is_empty());
+        // Nothing to show yet: placeholder cards, breathing, where the streams will be.
+        let loading_streams = self.waiting_for_prefetch || (!self.groups.is_empty() && self.groups.iter().all(|g| g.streams.is_empty()) && self.groups.iter().any(|g| g.loading));
+        let hero_top = (f32::from(window.viewport_size().height) * 0.24).max(48.);
+        let errors: Vec<String> = self.groups.iter().filter_map(|g| g.error.as_ref().map(|e| format!("{}: {e}", g.addon))).collect();
+        let series = kind == "series";
 
-        let no_streams = self.groups.iter().all(|g| !g.loading && g.streams.is_empty());
-        let errors: Vec<String> =
-            self.groups.iter().filter_map(|g| g.error.as_ref().map(|e| format!("{}: {e}", g.addon))).collect();
-
-        let hero_height = 520.;
-        div()
-            .id("details")
-            .size_full()
-            .bg(BG)
+        // The movie, over its backdrop.
+        let info = div()
+            .id("details-info")
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(
                 div()
-                    .relative()
-                    .w_full()
-                    .h(px(hero_height))
-                    .when_some(backdrop, |d, image| {
-                        d.child(img(ImageSource::Render(image)).absolute().size_full().object_fit(ObjectFit::Cover))
-                    })
-                    .child(div().absolute().size_full().bg(linear_gradient(
-                        180.,
-                        linear_color_stop(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.1 }, 0.),
-                        linear_color_stop(BG, 1.),
-                    )))
+                    .min_h(px(f32::from(window.viewport_size().height)))
+                    .px(px(44.))
+                    // Below the window's buttons, which sit over this corner now that the page goes to the top.
+                    .pt(px(52.))
+                    .pb(px(40.))
+                    .flex()
+                    .flex_col()
+                    .child(ui::round_button("back", "back", 44.).bg(SCRIM).on_click(cx.listener(|_, _, _, cx| cx.emit(DetailsEvent::Back))))
+                    // The title block starts at the same place whatever arrives later, so nothing jumps: what comes
+                    // late (the description, the trailers) appears below it.
+                    .child(div().h(px(hero_top)))
                     .child(
                         div()
-                            .absolute()
-                            .top(px(44.))
-                            .left(px(28.))
-                            .child(ui::round_button("back", "back", 44.).bg(SCRIM).on_click(cx.listener(|_, _, _, cx| cx.emit(DetailsEvent::Back)))),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(20.))
-                            .left(px(44.))
-                            .right(px(44.))
                             .flex()
                             .flex_col()
                             .gap(px(14.))
-                            .child(match logo {
-                                Some(logo) => img(ImageSource::Render(logo)).max_w(px(420.)).max_h(px(140.)).object_fit(ObjectFit::Contain).into_any_element(),
-                                None => div().text_size(px(46.)).font_weight(FontWeight::BOLD).text_color(TEXT).child(title.clone()).into_any_element(),
+                            .child(
+                                // The logo's place is kept from the start: the title stands in it until the logo comes,
+                                // which then fades in.
+                                div().h(px(150.)).flex().items_end().child(match logo {
+                                    Some(logo) => img(ImageSource::Render(logo))
+                                        .max_w(px(420.))
+                                        .max_h(px(150.))
+                                        .object_fit(ObjectFit::Contain)
+                                        .with_animation(("logo", key_of(logo_url.as_deref().unwrap_or(""))), fade(260), |e, d| e.opacity(d))
+                                        .into_any_element(),
+                                    None => div().text_size(px(46.)).line_height(px(52.)).font_weight(FontWeight::BOLD).text_color(TEXT).child(title.clone()).into_any_element(),
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .when_some(rating.clone(), |d, r| d.child(ui::imdb_badge(&r, 1.15)))
+                                    .child(div().text_size(px(15.)).text_color(TEXT2).child(facts.join("  ·  "))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(10.))
+                                    .when(!series, |d| {
+                                        d.child(
+                                            ui::button("play", play_label, true).when(first.is_none(), |b| b.opacity(0.5)).on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    if let Some(stream) = this.first_stream() {
+                                                        this.play(stream, cx);
+                                                    }
+                                                },
+                                            )),
+                                        )
+                                    })
+                                    .when_some(first_trailer, |d, trailer| {
+                                        d.child(
+                                            ui::icon_button("trailer", "trailer", false, "Play the trailer")
+                                                .on_click(cx.listener(move |this, _, _, cx| this.play_trailer(trailer.clone(), cx))),
+                                        )
+                                    })
+                                    .child(
+                                        ui::icon_button("watched", "watched", watched, if watched { "Watched · click to unmark" } else { "Mark as watched" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let (id, kind, title) = (this.preview.id.clone(), kind.clone(), title.clone());
+                                                this.store.update(cx, |s, cx| s.toggle_watched(&id, &kind, &title, cx));
+                                            })),
+                                    )
+                                    .child(
+                                        ui::icon_button("library", "library", in_library, if in_library { "In your library · click to remove" } else { "Add to library" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let item = this.library_item();
+                                                this.store.update(cx, |s, cx| s.toggle_library(item, cx));
+                                            })),
+                                    ),
+                            )
+                            .when_some(meta.as_ref().and_then(|m| m.description.clone()), |d, text| {
+                                d.child(div().max_w(px(680.)).text_size(px(16.)).line_height(px(25.)).text_color(TEXT2).child(text))
                             })
-                            .child(div().text_size(px(15.)).text_color(TEXT2).child(facts.join("  ·  "))),
+                            .when_some(meta.as_ref().filter(|m| !m.cast.is_empty() || !m.director.is_empty()), |d, m| {
+                                let mut credit = Vec::new();
+                                if !m.director.is_empty() {
+                                    credit.push(format!("Director: {}", m.director.join(", ")));
+                                }
+                                if !m.cast.is_empty() {
+                                    credit.push(format!("Cast: {}", m.cast.iter().take(6).cloned().collect::<Vec<_>>().join(", ")));
+                                }
+                                d.child(div().max_w(px(680.)).text_size(px(14.)).text_color(TEXT3).child(credit.join("   ")))
+                            })
+                            .when_some(self.trailer_note.clone(), |d, note| d.child(div().text_size(px(14.)).text_color(TEXT2).child(note)))
+                            .children(trailer_row),
                     ),
+            );
+
+        // The streams, beside it: they scroll on their own.
+        let panel = div()
+            .w(px(if width > 1500. { 460. } else { 400. }))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(gpui::Rgba { r: 0.06, g: 0.06, b: 0.07, a: 0.92 })
+            .border_l_1()
+            .border_color(LINE)
+            .child(
+                div()
+                    .px(px(20.))
+                    .pt(px(58.))
+                    .pb(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).child("Streams"))
+                    .when(!series, |d| d.child(filters)),
             )
             .child(
                 div()
-                    .px(px(44.))
-                    .pb(px(60.))
+                    .id("streams-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(20.))
+                    .pb(px(24.))
                     .flex()
                     .flex_col()
-                    .gap(px(16.))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.))
-                            .child(
-                                ui::button("play", play_label, true)
-                                    .when(first.is_none(), |b| b.opacity(0.5))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(stream) = this.first_stream() {
-                                            this.play(stream, cx);
-                                        }
-                                    })),
-                            )
-                            .when_some(first_trailer, |d, trailer| {
-                                d.child(ui::button("trailer", "Trailer", false).on_click(
-                                    cx.listener(move |this, _, _, cx| this.play_trailer(trailer.clone(), cx)),
-                                ))
-                            })
-                            .child(ui::button("watched", if watched { "Watched ✓" } else { "Mark watched" }, false).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    let (id, kind, title) = (this.preview.id.clone(), kind.clone(), title.clone());
-                                    this.store.update(cx, |s, cx| s.toggle_watched(&id, &kind, &title, cx));
-                                }),
-                            ))
-                            .child(ui::button("library", if in_library { "In library ✓" } else { "Add to library" }, false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    let item = this.library_item();
-                                    this.store.update(cx, |s, cx| s.toggle_library(item, cx));
-                                }),
-                            )),
-                    )
-                    .when_some(meta.as_ref().and_then(|m| m.description.clone()), |d, text| {
-                        d.child(div().max_w(px(900.)).text_size(px(16.)).line_height(px(25.)).text_color(TEXT2).child(text))
+                    .gap(px(8.))
+                    .when(series, |d| {
+                        d.child(div().text_size(px(14.)).text_color(TEXT3).child("Episodes aren't in Kinora yet: series show their details only."))
                     })
-                    .when_some(meta.as_ref().filter(|m| !m.cast.is_empty() || !m.director.is_empty()), |d, m| {
-                        let mut credit = Vec::new();
-                        if !m.director.is_empty() {
-                            credit.push(format!("Director: {}", m.director.join(", ")));
-                        }
-                        if !m.cast.is_empty() {
-                            credit.push(format!("Cast: {}", m.cast.iter().take(6).cloned().collect::<Vec<_>>().join(", ")));
-                        }
-                        d.child(div().max_w(px(900.)).text_size(px(14.)).text_color(TEXT3).child(credit.join("   ")))
-                    })
-                    .when_some(self.trailer_note.clone(), |d, note| d.child(div().text_size(px(14.)).text_color(TEXT2).child(note)))
-                    .children(trailer_row)
-                    .child(div().pt(px(18.)).text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).child("Streams"))
-                    .child(filters)
-                    .when(no_streams, |d| {
+                    .when(no_streams && !series, |d| {
                         d.child(div().text_size(px(14.)).text_color(TEXT3).child(if errors.is_empty() {
                             "No addon has a stream for this.".to_string()
                         } else {
                             errors.join("\n")
                         }))
                     })
-                    .child(div().flex().flex_col().gap(px(8.)).children(streams)),
-            )
+                    .when(!series && loading_streams, |d| d.children((0..5).map(skeleton_card)))
+                    .when(!series, |d| d.children(streams)),
+            );
+
+        div()
+            .size_full()
+            .relative()
+            .bg(BG)
+            .when_some(backdrop, |d, image| {
+                d.child(
+                    img(ImageSource::Render(image))
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .with_animation(("backdrop", key_of(&backdrop_key)), fade(320), |e, d| e.opacity(d)),
+                )
+            })
+            .child(div().absolute().size_full().bg(linear_gradient(
+                90.,
+                linear_color_stop(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.92 }, 0.),
+                linear_color_stop(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.25 }, 1.),
+            )))
+            .child(div().absolute().size_full().bg(linear_gradient(
+                0.,
+                linear_color_stop(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.85 }, 0.),
+                linear_color_stop(gpui::Rgba { r: 0., g: 0., b: 0., a: 0. }, 0.55),
+            )))
+            .child(div().relative().size_full().flex().child(info).child(panel))
     }
+}
+
+fn fade(ms: u64) -> gpui::Animation {
+    gpui::Animation::new(std::time::Duration::from_millis(ms)).with_easing(gpui::ease_out_quint())
+}
+
+fn key_of(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A stream card's shape, breathing, while the addons answer.
+fn skeleton_card(index: usize) -> AnyElement {
+    div()
+        .h(px(84.))
+        .rounded(px(12.))
+        .bg(CHIP)
+        .px(px(14.))
+        .py(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(div().w(px(120.)).h(px(12.)).rounded(px(4.)).bg(CHIP_HOVER))
+        .child(div().w(px(220.)).h(px(10.)).rounded(px(4.)).bg(CHIP_HOVER))
+        .child(div().w(px(160.)).h(px(10.)).rounded(px(4.)).bg(CHIP_HOVER))
+        .with_animation(
+            ("skeleton", index),
+            gpui::Animation::new(std::time::Duration::from_millis(1100)).repeat().with_easing(gpui::ease_in_out),
+            move |card, delta| {
+                // 0.45 → 0.9 → 0.45, each card a little after the one above it.
+                let phase = (delta + index as f32 * 0.12).fract();
+                let wave = 1. - (phase * 2. - 1.).abs();
+                card.opacity(0.45 + 0.45 * wave)
+            },
+        )
+        .into_any_element()
 }
 
 /// Streams shown per addon before "Show all": some addons send a thousand.

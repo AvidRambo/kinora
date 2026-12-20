@@ -1,0 +1,14 @@
+#!/bin/bash
+# Packs an app into a disk image that opens to a window with the app and a shortcut to Applications, to drag one onto
+# the other: script/dmg target/Kinora.app target/Kinora-0.1.0.dmg
+set -euo pipefail
+app="$1"
+dmg="$2"
+name=$(basename "$app" .app)
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+ditto "$app" "$stage/$name.app"
+ln -s /Applications "$stage/Applications"
+rm -f "$dmg"
+hdiutil create -quiet -volname "$name" -srcfolder "$stage" -fs HFS+ -format ULFO -ov "$dmg"
+echo "Built $dmg ($(du -h "$dmg" | cut -f1))"

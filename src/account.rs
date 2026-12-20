@@ -38,7 +38,7 @@ pub struct Account {
     pub client_id: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub profile_index: i64,
     pub name: String,
@@ -478,6 +478,14 @@ impl Account {
         let _: Value = self.rpc(
             "sync_push_watch_progress",
             json!({ "p_profile_id": profile, "p_entries": [entry], "p_origin_client_id": self.client_id }),
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_progress(&self, profile: i64, key: &str) -> Result<()> {
+        let _: Value = self.rpc(
+            "sync_delete_watch_progress",
+            json!({ "p_profile_id": profile, "p_keys": [key], "p_origin_client_id": self.client_id }),
         )?;
         Ok(())
     }

@@ -356,6 +356,32 @@ fn strings<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
 mod tests {
     use super::*;
 
+    /// What catalog previews carry about ratings, and where their posters come from.
+    #[test]
+    #[ignore]
+    fn live_ratings() {
+        let path = dirs::data_dir().unwrap().join("Nuvio/nuvio_addons.properties");
+        let text = std::fs::read_to_string(path).unwrap();
+        let line = text.lines().find(|l| l.starts_with("installed_addon_urls_1=")).unwrap();
+        let value = line.split_once('=').unwrap().1.replace("\\:", ":").replace("\\=", "=");
+        let urls: Vec<String> = serde_json::from_str(&value).unwrap();
+        for url in urls {
+            let Ok(addon) = Addon::fetch(&url) else { continue };
+            for c in addon.manifest.catalogs.iter().filter(|c| c.kind == "movie" && c.is_browsable() && !c.requires("search")).take(3) {
+                let extra: Vec<(&str, String)> = if c.requires("genre") { vec![("genre", c.genre_options()[0].clone())] } else { vec![] };
+                let raw: serde_json::Value = crate::net::get_json(&addon.url("catalog", &c.kind, &c.id, &extra)).unwrap_or_default();
+                let metas = raw["metas"].as_array().cloned().unwrap_or_default();
+                let rated = metas.iter().filter(|m| !m["imdbRating"].is_null() && m["imdbRating"] != "").count();
+                let hosts: std::collections::BTreeSet<String> = metas.iter().filter_map(|m| m["poster"].as_str()).map(|p| {
+                    let h = crate::net::host(p).to_string();
+                    let path_hint = if p.contains("rating") || p.contains("rpdb") || p.contains("badge") { " (rating poster)" } else { "" };
+                    format!("{h}{path_hint}")
+                }).collect();
+                println!("{} / {}: {} items, {} with imdbRating, poster hosts {:?}", addon.manifest.name, c.title(), metas.len(), rated, hosts);
+            }
+        }
+    }
+
     /// Where each meta addon puts a movie's trailers: `cargo test live_trailers -- --ignored --nocapture`.
     #[test]
     #[ignore]

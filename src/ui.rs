@@ -29,6 +29,11 @@ impl AssetSource for Assets {
             "icons/mute.svg" => Some(include_bytes!("../assets/icons/mute.svg")),
             "icons/fullscreen.svg" => Some(include_bytes!("../assets/icons/fullscreen.svg")),
             "icons/subtitles.svg" => Some(include_bytes!("../assets/icons/subtitles.svg")),
+            "kinora-icon.png" => Some(include_bytes!("../assets/mac/kinora-icon-64.png")),
+            "icons/trailer.svg" => Some(include_bytes!("../assets/icons/trailer.svg")),
+            "icons/watched.svg" => Some(include_bytes!("../assets/icons/watched.svg")),
+            "icons/info.svg" => Some(include_bytes!("../assets/icons/info.svg")),
+            "icons/trash.svg" => Some(include_bytes!("../assets/icons/trash.svg")),
             "icons/audio.svg" => Some(include_bytes!("../assets/icons/audio.svg")),
             "icons/rewind.svg" => Some(include_bytes!("../assets/icons/rewind.svg")),
             "icons/forward.svg" => Some(include_bytes!("../assets/icons/forward.svg")),
@@ -129,11 +134,11 @@ pub fn menu(
             .on_click(move |_: &ClickEvent, window, cx| pick(i, window, cx))
     });
     deferred(
-        div()
-            .absolute()
-            .top(px(46.))
-            .left_0()
-            .child(
+        // Anchored where the chip ends (just below it), and kept inside the window.
+        gpui::anchored().snap_to_window_with_margin(px(12.)).child(
+            div()
+                .mt(px(6.))
+                .child(
                 div()
                     .id(id)
                     .occlude()
@@ -146,7 +151,8 @@ pub fn menu(
                     .shadow_lg()
                     .on_mouse_down_out(move |_, window, cx| close(window, cx))
                     .children(rows),
-            ),
+                ),
+        ),
     )
     .with_priority(2)
     .into_any_element()
@@ -171,6 +177,96 @@ pub fn title_bar(id: &'static str) -> Stateful<Div> {
                 window.start_window_move();
             }
         })
+}
+
+/// Posters drawn by rating-poster services already carry their ratings; a badge on them would say it twice.
+pub fn poster_has_ratings(url: &str) -> bool {
+    ["top-posters.com", "ratingposterdb.com", "aioratings", "btttr.cc"].iter().any(|h| url.contains(h))
+}
+
+/// The IMDb rating as a small badge: the yellow mark, the score, and how many voted ("7.5 · 12k").
+pub fn imdb_badge(rating: &crate::imdb::Rating, scale: f32) -> Div {
+    let votes = (rating.votes > 0).then(|| rating.votes_short());
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5. * scale))
+        .pl(px(3. * scale))
+        .pr(px(7. * scale))
+        .py(px(3. * scale))
+        .rounded(px(7. * scale))
+        .bg(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.72 })
+        .child(
+            div()
+                .px(px(4. * scale))
+                .py(px(1. * scale))
+                .rounded(px(4. * scale))
+                .bg(gpui::Rgba { r: 0.96, g: 0.77, b: 0.09, a: 1. })
+                .text_size(px(10. * scale))
+                .font_weight(gpui::FontWeight::BLACK)
+                .text_color(gpui::black())
+                .child("IMDb"),
+        )
+        .child(div().text_size(px(12.5 * scale)).font_weight(gpui::FontWeight::BOLD).text_color(TEXT).child(rating.score()))
+        .when_some(votes, |d, v| d.child(div().text_size(px(11.5 * scale)).text_color(TEXT2).child(v)))
+}
+
+/// A key, drawn as a quiet keycap: how to get into or out of something.
+pub fn key_hint(key: &'static str) -> Div {
+    div()
+        .flex_none()
+        .h(px(22.))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(gpui::Rgba { r: 1., g: 1., b: 1., a: 0.14 })
+        .text_size(px(12.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(TEXT3)
+        .child(key)
+}
+
+/// A small label that appears over what the pointer rests on.
+pub struct Tooltip(SharedString);
+
+impl gpui::Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .mt(px(6.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(8.))
+            .bg(MENU)
+            .border_1()
+            .border_color(gpui::Rgba { r: 1., g: 1., b: 1., a: 0.08 })
+            .text_size(px(13.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(TEXT)
+            .child(self.0.clone())
+    }
+}
+
+pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let text: SharedString = text.into();
+    move |_, cx| gpui::AppContext::new(cx, |_| Tooltip(text.clone())).into()
+}
+
+/// A square button with an icon, solid white when `on` (watched, in the library), with a tooltip naming it.
+pub fn icon_button(id: impl Into<ElementId>, name: &'static str, on: bool, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(44.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(12.))
+        .cursor_pointer()
+        .when(on, |b| b.bg(ACCENT).hover(|s| s.opacity(0.88)))
+        .when(!on, |b| b.bg(CHIP).hover(|s| s.bg(CHIP_HOVER)))
+        .child(icon(name, 20., if on { ON_ACCENT } else { TEXT }))
+        .tooltip(tooltip(label))
 }
 
 pub fn stop(_: &gpui::MouseDownEvent, _: &mut Window, cx: &mut App) {

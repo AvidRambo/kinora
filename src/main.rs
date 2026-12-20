@@ -8,10 +8,14 @@ mod account;
 mod addon;
 mod details;
 mod discover;
+mod imdb;
+mod grid;
 mod images;
+mod library;
 mod input;
 mod mpv;
 mod net;
+mod picker;
 mod player;
 mod shell;
 mod signin;
@@ -23,7 +27,7 @@ mod ytdlp;
 use gpui::{App, Bounds, KeyBinding, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};
 use gpui_platform::application;
 
-actions!(app, [Quit, FocusSearch, GoBack, GoForward]);
+actions!(app, [Quit, FocusSearch, GoBack, GoForward, ToggleMenu]);
 
 /// What goes wrong, to the terminal the app was started from.
 struct Stderr;
@@ -49,6 +53,7 @@ fn main() {
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-f", FocusSearch, None),
             KeyBinding::new("cmd-[", GoBack, None),
             KeyBinding::new("cmd-]", GoForward, None),
+            KeyBinding::new("cmd-k", ToggleMenu, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 

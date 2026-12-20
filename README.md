@@ -1,3 +1,5 @@
+<img src="assets/mac/kinora-icon-256.png" width="128" alt="Kinora icon: a dark cat with play buttons for pupils">
+
 # Kinora
 
 A small, fast, unofficial client for [Nuvio](https://nuvio.tv) on the Mac. Native Rust, drawn on the GPU with [GPUI](https://github.com/zed-industries/gpui)
@@ -52,11 +54,18 @@ Speed is the feature. Every decision here is checked against it:
 
 ## What it does
 
+- **Made for the keyboard, and quick with the mouse.** A top bar like HEY's; 1–4 go to Home, Library, your
+  latest Continue Watching title and Settings; S searches; ⌘K opens the places menu; arrows move through posters
+  (the page glides to keep the chosen one in view) and Enter opens it. A right click on a title opens its actions:
+  details, start over, mark watched, remove from Continue Watching, add to or remove from the library.
+- **Opens instantly.** The poster you rest on is fetched ahead (its details, backdrop and logo, then its streams), and
+  what was fetched is kept, so a movie's page usually opens complete.
 - **Search and Discover**: search across every addon that can search. Discover browses one catalog at a time by
   type, catalog and genre, the way Nuvio's Search screen does, with posters that load as you scroll.
 - **Continue Watching** and **Library**, synced with your Nuvio account.
-- **A movie's page**: backdrop, facts, Play/Resume, watched, library, trailers, and every stream from every addon.
-  Streams can be filtered by addon and quality (4K / 1080p / 720p / SD).
+- **A movie's page**, edge to edge: backdrop, logo, facts, Play/Resume, trailer, watched, library, and beside them
+  every stream from every addon, filtered by addon and quality.
+- **Library** with All / Movies / Series. (Series show their details; episodes are [#2](https://github.com/AvidRambo/kinora/issues/2).)
 - **The player**:
   - mpv with hardware decoding
   - audio tracks, picked automatically from your Nuvio language preferences (e.g. Latin American Spanish before
@@ -66,25 +75,34 @@ Speed is the feature. Every decision here is checked against it:
   - a volume slider and fullscreen
   - progress saved to your account as you watch
 - **Trailers** from YouTube, played in the same player through yt-dlp.
+- **IMDb ratings and vote counts everywhere** (posters, Continue Watching, Library, a movie's page), e.g. "7.9 · 46k".
+  They come from IMDb's own daily file, which Kinora fetches once a day (about 9 MB, 1.75 million titles) and searches on
+  disk: no lookups while you scroll, and next to no memory. Posters that already have ratings drawn on them get no
+  second badge.
 
 ### Keys
 
 | Key | Action |
 | --- | --- |
-| ⌘F | Search |
-| ⌘[ / ⌘] (or the mouse's side buttons) | Back / forward |
+| S or ⌘F | Search |
+| ⌘K | The places menu (↑ ↓ Enter, 1–4) |
+| ← → ↑ ↓, Enter | Move through posters, open the chosen one |
+| Right click | A title's actions |
+| ⌘[ / ⌘] (or the mouse's side buttons) | Back / forward (not in the player) |
 | Space or K | Play / pause |
 | ← → or J L | Back / forward 10 s |
 | ↑ ↓ / M | Volume / mute |
 | F, or double-click the video | Fullscreen |
 | [ ] | Slower / faster |
 | Z X | Subtitles 0.1 s earlier / later |
-| Esc | Close a menu, leave fullscreen, leave the player |
+| 1 2 3 4 | Home, Library, your latest Continue Watching title, Settings (not while typing, not in the player) |
+| Esc | Leave the search field (again: clear the search), close a menu, leave fullscreen, leave the player |
 
 ## Install
 
-Download the latest **Kinora-…-macos-arm64.zip** from [Releases](https://github.com/AvidRambo/kinora/releases/latest),
-open it, and drag **Kinora** to Applications. Everything it needs is inside the app: nothing else to install.
+Download the latest **Kinora-….dmg** from [Releases](https://github.com/AvidRambo/kinora/releases/latest) and open it.
+In the window that opens, drag **Kinora** onto **Applications**. Everything it needs is inside the app: nothing else
+to install.
 
 - Apple silicon, and the macOS version given in the release (the bundled mpv sets the minimum).
 - **The first time:** Kinora isn't signed with an Apple Developer ID yet, so macOS says it can't verify it. Click
@@ -105,7 +123,8 @@ brew install mpv
 script/backend-from-nuvio     # writes backend.env from an installed Nuvio.app (see Backend)
 cargo run                     # a development build, with its own data folder
 script/bundle                 # target/Kinora.app, self-contained
-script/release                # publishes Cargo.toml's version as a GitHub release
+script/dmg target/Kinora.app target/Kinora.dmg   # the drag-to-Applications disk image
+script/release                # publishes Cargo.toml's version as a GitHub release (a .dmg)
 ```
 
 ## Backend
@@ -166,6 +185,8 @@ never uses here).
 - [GPUI](https://github.com/zed-industries/gpui) (Apache-2.0). The text field started as its `input` example.
 - [mpv](https://mpv.io) and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 - Icons: [Lucide](https://lucide.dev) (ISC), in `assets/icons`.
+- Ratings: [IMDb's datasets](https://developer.imdb.com/non-commercial-datasets/), which IMDb offers for personal
+  and non-commercial use. Each copy of Kinora downloads them for its own user.
 - [Nuvio](https://github.com/NuvioMedia), whose apps and addon ecosystem this builds on.
 
 ## License

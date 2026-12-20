@@ -67,6 +67,20 @@ impl PlayerPrefs {
     }
 }
 
+/// One addon's answer for a title's streams.
+#[derive(Clone)]
+pub struct StreamGroup {
+    pub addon: String,
+    pub streams: Vec<crate::addon::Stream>,
+    pub error: Option<String>,
+}
+
+/// Backdrops and logos are asked for at these widths (pixels) wherever they are shown, so a fetch ahead is the one
+/// the screen uses.
+pub const BACKDROP_WIDTH: u32 = 1920;
+pub const LOGO_WIDTH: u32 = 840;
+const STREAMS_KEPT: Duration = Duration::from_secs(10 * 60);
+
 pub enum StoreEvent {
     AddonsChanged,
     Changed,
@@ -85,6 +99,10 @@ struct Saved {
     titles: HashMap<String, (String, Option<String>)>,
     #[serde(default)]
     player: PlayerPrefs,
+    #[serde(default)]
+    ratings: HashMap<String, String>,
+    #[serde(default)]
+    profiles: Vec<Profile>,
 }
 
 pub struct Store {
@@ -100,7 +118,18 @@ pub struct Store {
     /// Names and artwork of what is in progress but not in the library, from the addons.
     pub titles: HashMap<String, (String, Option<String>)>,
     pub player: PlayerPrefs,
+    /// IMDb ratings by id, from catalogs, the library and lookups; "" for a title that has none.
+    ratings: HashMap<String, String>,
+    /// IMDb's ratings file, searched on disk, and what was looked up in it (a screen asks every frame).
+    imdb: Option<crate::imdb::Ratings>,
+    imdb_seen: std::cell::RefCell<HashMap<String, Option<crate::imdb::Rating>>>,
     looking_up: bool,
+    /// Titles' details and streams, fetched ahead (a poster the pointer or the keyboard rests on) or when opened, so
+    /// opening one shows what it has at once. Details are kept; streams for ten minutes.
+    metas: HashMap<String, crate::addon::MetaDetail>,
+    metas_asked: std::collections::HashSet<String>,
+    pub streams: HashMap<String, (Instant, Vec<StreamGroup>)>,
+    streams_asked: std::collections::HashSet<String>,
     cursors: (Option<i64>, Option<i64>, Option<i64>),
     pub syncing: bool,
     pub error: Option<String>,
@@ -150,13 +179,21 @@ impl Store {
             watched: HashMap::new(),
             titles: HashMap::new(),
             player: PlayerPrefs::default(),
+            ratings: HashMap::new(),
+            imdb: crate::imdb::Ratings::open(),
+            imdb_seen: std::cell::RefCell::new(HashMap::new()),
             looking_up: false,
+            metas: HashMap::new(),
+            metas_asked: std::collections::HashSet::new(),
+            streams: HashMap::new(),
+            streams_asked: std::collections::HashSet::new(),
             cursors: (None, None, None),
             syncing: false,
             error: None,
             last_pull: None,
             _timer: timer,
         };
+        store.refresh_imdb(cx);
         if signed_in {
             store.load_saved();
             if !store.addon_rows.is_empty() {
@@ -266,6 +303,12 @@ impl Store {
         if let Some(items) = pulled.library {
             self.library = items.into_iter().map(|i| (i.content_id.clone(), i)).collect();
         }
+        let library_ratings: Vec<(String, String)> = self
+            .library
+            .values()
+            .filter_map(|i| i.imdb_rating.filter(|r| *r > 0.).map(|r| (i.content_id.clone(), format!("{r:.1}"))))
+            .collect();
+        self.ratings.extend(library_ratings);
         for d in pulled.library_deltas {
             if d.is_delete() {
                 self.library.remove(&d.row.content_id);
@@ -334,7 +377,7 @@ impl Store {
                                 .iter()
                                 .filter(|a| a.serves("meta", kind, id))
                                 .find_map(|a| a.meta(kind, id).ok().flatten())
-                                .map(|m| (id.clone(), (m.name, m.background.or(m.poster))))
+                                .map(|m| (id.clone(), (m.name, m.background.or(m.poster)), m.imdb_rating))
                         })
                     })
                     .collect();
@@ -345,7 +388,10 @@ impl Store {
             let found = task.await;
             let _ = this.update(cx, |store, cx| {
                 store.looking_up = false;
-                store.titles.extend(found);
+                for (id, title, rating) in found {
+                    store.note_rating(&id, rating.as_deref());
+                    store.titles.insert(id, title);
+                }
                 store.save();
                 cx.emit(StoreEvent::Changed);
                 cx.notify();
@@ -390,6 +436,129 @@ impl Store {
         list.sort_by(|a, b| b.last_watched.cmp(&a.last_watched));
         list.truncate(20);
         list
+    }
+
+    /// A title's IMDb rating and votes, from IMDb's own file; failing that, the rating its catalog or the library
+    /// gave (without votes).
+    pub fn rating(&self, id: &str) -> Option<crate::imdb::Rating> {
+        if let Some(imdb) = &self.imdb {
+            let found = *self.imdb_seen.borrow_mut().entry(id.to_string()).or_insert_with(|| imdb.get(id));
+            if found.is_some() {
+                return found;
+            }
+        }
+        self.ratings.get(id).and_then(|r| crate::imdb::Rating::from_text(r))
+    }
+
+    /// IMDb's ratings, fetched again when a day old, in the background.
+    fn refresh_imdb(&mut self, cx: &mut Context<Self>) {
+        if !crate::imdb::stale() {
+            return;
+        }
+        let task = cx.background_spawn(async move { crate::imdb::refresh() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |store, cx| match result {
+                Ok(_) => {
+                    store.imdb = crate::imdb::Ratings::open();
+                    store.imdb_seen.borrow_mut().clear();
+                    cx.emit(StoreEvent::Changed);
+                    cx.notify();
+                }
+                Err(error) => log::warn!("IMDb ratings: {error:#}"),
+            });
+        })
+        .detach();
+    }
+
+    /// A rating a catalog or a meta came with, kept so every screen can show it.
+    pub fn note_rating(&mut self, id: &str, rating: Option<&str>) {
+        if let Some(r) = rating.map(str::trim).filter(|r| !r.is_empty() && *r != "0" && *r != "0.0") {
+            self.ratings.insert(id.to_string(), r.to_string());
+        }
+    }
+
+    pub fn meta(&self, id: &str) -> Option<&crate::addon::MetaDetail> {
+        self.metas.get(id)
+    }
+
+    /// A title's details, and its backdrop and logo, fetched ahead of being opened.
+    pub fn prefetch_meta(&mut self, id: &str, kind: &str, cx: &mut Context<Self>) {
+        if self.metas.contains_key(id) || !self.metas_asked.insert(id.to_string()) {
+            return;
+        }
+        let addons: Vec<Addon> = self.addons.iter().filter(|a| a.serves("meta", kind, id)).cloned().collect();
+        let (id, kind) = (id.to_string(), kind.to_string());
+        let task = cx.background_spawn(async move { addons.iter().find_map(|a| a.meta(&kind, &id).ok().flatten()) });
+        cx.spawn(async move |this, cx| {
+            let meta = task.await;
+            let _ = this.update(cx, |store, cx| {
+                if let Some(meta) = meta {
+                    if let Some(url) = meta.background.as_deref() {
+                        crate::images::get(url, BACKDROP_WIDTH, cx);
+                    }
+                    if let Some(url) = meta.logo.as_deref() {
+                        crate::images::get(url, LOGO_WIDTH, cx);
+                    }
+                    store.note_rating(&meta.id.clone(), meta.imdb_rating.clone().as_deref());
+                    store.metas.insert(meta.id.clone(), meta);
+                    cx.emit(StoreEvent::Changed);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Streams kept from a fetch less than ten minutes old.
+    pub fn fresh_streams(&self, id: &str) -> Option<&Vec<StreamGroup>> {
+        self.streams.get(id).filter(|(at, _)| at.elapsed() < STREAMS_KEPT).map(|(_, groups)| groups)
+    }
+
+    /// Every addon's streams for a title, fetched ahead of it being opened (once per ten minutes).
+    pub fn prefetch_streams(&mut self, id: &str, kind: &str, cx: &mut Context<Self>) {
+        if self.fresh_streams(id).is_some() || !self.streams_asked.insert(id.to_string()) {
+            return;
+        }
+        let addons: Vec<Addon> = self.addons.iter().filter(|a| a.serves("stream", kind, id)).cloned().collect();
+        let (id, kind) = (id.to_string(), kind.to_string());
+        let key = id.clone();
+        let task = cx.background_spawn(async move {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = addons
+                    .iter()
+                    .map(|addon| {
+                        let (id, kind) = (id.clone(), kind.clone());
+                        s.spawn(move || {
+                            let result = addon.streams(&kind, &id);
+                            StreamGroup {
+                                addon: addon.manifest.name.clone(),
+                                streams: result.as_ref().map(|s| s.iter().filter(|s| s.is_playable()).cloned().collect()).unwrap_or_default(),
+                                error: result.err().map(|e| format!("{e:#}")),
+                            }
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>()
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let groups = task.await;
+            let _ = this.update(cx, |store, cx| {
+                store.streams_asked.remove(&key);
+                store.streams.insert(key, (Instant::now(), groups));
+                cx.emit(StoreEvent::Changed);
+            });
+        })
+        .detach();
+    }
+
+    pub fn prefetching_streams(&self, id: &str) -> bool {
+        self.streams_asked.contains(id)
+    }
+
+    /// Streams fetched while a title was open, kept for going back to it.
+    pub fn keep_streams(&mut self, id: &str, groups: Vec<StreamGroup>) {
+        self.streams.insert(id.to_string(), (Instant::now(), groups));
     }
 
     pub fn in_library(&self, id: &str) -> bool {
@@ -440,6 +609,27 @@ impl Store {
                 && let Err(e) = account.push_watched(profile, &item)
             {
                 log::warn!("watched: {e:#}");
+            }
+        })
+        .detach();
+        self.save();
+        cx.emit(StoreEvent::Changed);
+        cx.notify();
+    }
+
+    /// Takes a title out of Continue Watching here and on the account's other devices.
+    pub fn remove_progress(&mut self, id: &str, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self.progress.iter().filter(|(_, p)| p.content_id == id).map(|(k, _)| k.clone()).collect();
+        for key in &keys {
+            self.progress.remove(key);
+        }
+        let account = self.account.clone();
+        let profile = self.profile;
+        cx.background_spawn(async move {
+            for key in keys {
+                if let Err(e) = account.delete_progress(profile, &key) {
+                    log::warn!("removing progress: {e:#}");
+                }
             }
         })
         .detach();
@@ -499,6 +689,8 @@ impl Store {
         self.cursors = (saved.library_cursor, saved.progress_cursor, saved.watched_cursor);
         self.titles = saved.titles;
         self.player = saved.player;
+        self.ratings = saved.ratings;
+        self.profiles = saved.profiles;
     }
 
     fn save(&self) {
@@ -512,6 +704,8 @@ impl Store {
             watched_cursor: self.cursors.2,
             titles: self.titles.clone(),
             player: self.player.clone(),
+            ratings: self.ratings.clone(),
+            profiles: self.profiles.clone(),
         };
         let path = saved_path(self.profile);
         let temp = path.with_extension("tmp");

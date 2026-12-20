@@ -2,16 +2,17 @@
 //! it, and the player over everything. Signed out, the sign-in screen is all there is.
 
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, ImageSource, ObjectFit, Subscription, Window, div, img, prelude::*, px,
+    AnimationExt as _, MouseButton, AnyElement, Context, Entity, FontWeight, ImageSource, ObjectFit, Subscription, Window, div, img, prelude::*, px,
 };
 
 use crate::{
-    FocusSearch, GoBack, GoForward,
+    FocusSearch, GoBack, GoForward, ToggleMenu,
     addon::MetaPreview,
     details::{Details, DetailsEvent},
     discover::{Discover, DiscoverEvent},
     images,
     player::{Player, PlayerEvent},
+    library::{Library, LibraryEvent},
     signin::SignIn,
     store::{Phase, Store},
     theme::*,
@@ -20,9 +21,25 @@ use crate::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Search,
+    Home,
     Library,
     Settings,
+}
+
+/// The actions sheet a right click opens on a title.
+struct Sheet {
+    preview: MetaPreview,
+    in_continue: bool,
+    index: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SheetAction {
+    Details,
+    StartOver,
+    Watched,
+    Remove,
+    Library,
 }
 
 pub struct Shell {
@@ -40,16 +57,27 @@ pub struct Shell {
     /// Held when nothing else has the keyboard: GPUI gives a key only to what has focus and what holds it, so
     /// without this the window's own keys (Command-[ and the rest) would reach no one.
     focus: gpui::FocusHandle,
+    menu_open: bool,
+    /// The place the keyboard has chosen in the open menu.
+    menu_index: usize,
+    library: Entity<Library>,
+    sheet: Option<Sheet>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Shell {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let discover = cx.new(|cx| Discover::new(store.clone(), window, cx));
+        let library = cx.new(|cx| Library::new(store.clone(), cx));
         let subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe_in(&discover, window, |this, _, event, window, cx| match event {
                 DiscoverEvent::Open(preview) => this.open(preview.clone(), window, cx),
+                DiscoverEvent::Actions(preview, in_continue) => this.open_sheet(preview.clone(), *in_continue, cx),
+            }),
+            cx.subscribe_in(&library, window, |this, _, event, window, cx| match event {
+                LibraryEvent::Open(preview) => this.open(preview.clone(), window, cx),
+                LibraryEvent::Actions(preview) => this.open_sheet(preview.clone(), false, cx),
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -59,15 +87,19 @@ impl Shell {
         ];
         Shell {
             store,
-            page: Page::Search,
+            page: Page::Home,
             signin: None,
             discover,
             details: None,
             player: None,
             player_error: None,
-            history: vec![(Page::Search, None)],
+            history: vec![(Page::Home, None)],
             at: 0,
             focus: cx.focus_handle(),
+            menu_open: false,
+            menu_index: 0,
+            library,
+            sheet: None,
             _subscriptions: subscriptions,
         }
     }
@@ -121,8 +153,8 @@ impl Shell {
     }
 
     fn go_back(&mut self, _: &GoBack, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(player) = self.player.clone() {
-            player.update(cx, |player, cx| player.leave(cx));
+        // Leaving the player is Escape or its back button: a stray key or mouse button must not stop the movie.
+        if self.player.is_some() {
             return;
         }
         if self.at > 0 {
@@ -154,114 +186,555 @@ impl Shell {
         if self.player.is_some() {
             return;
         }
-        if self.page != Page::Search || self.details.is_some() {
-            self.go_to(Page::Search, None, cx);
+        if self.page != Page::Home || self.details.is_some() {
+            self.go_to(Page::Home, None, cx);
         }
-        let handle = self.discover.read(cx).search_focus(cx);
-        window.focus(&handle, cx);
+        // After the screen has switched to Home and drawn, so the list it scrolls is the one on screen.
+        let discover = self.discover.clone();
+        window.on_next_frame(move |window, cx| discover.update(cx, |d, cx| d.focus_search(window, cx)));
+        self.discover.update(cx, |d, cx| d.focus_search(window, cx));
         cx.notify();
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let item = |page: Page, icon: &'static str, current: Page, cx: &mut Context<Self>| {
-            let chosen = page == current;
-            div()
-                .id(icon)
-                .size(px(48.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(14.))
-                .cursor_pointer()
-                .when(chosen, |d| d.bg(ACCENT))
-                .when(!chosen, |d| d.hover(|s| s.bg(CHIP)))
-                .child(ui::icon(icon, 22., if chosen { ON_ACCENT } else { TEXT2 }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.page != page || this.details.is_some() {
-                        this.go_to(page, None, cx);
+    /// The keyboard, when no field has it. 1 Home, 2 Library, 3 the newest in Continue Watching, 4 Settings, S to
+    /// search; arrows, Enter and Escape move through the screen's posters (or the open menu). Never in the player, where
+    /// a stray key must not take the movie away.
+    fn key_down(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.modified() || self.player.is_some() || self.store.read(cx).phase == Phase::SignedOut {
+            return;
+        }
+        let key = keystroke.key.as_str();
+        if self.sheet.is_some() {
+            let count = self.sheet_actions(cx).len();
+            match key {
+                "up" => {
+                    if let Some(s) = &mut self.sheet {
+                        s.index = s.index.saturating_sub(1);
                     }
-                }))
+                }
+                "down" => {
+                    if let Some(s) = &mut self.sheet {
+                        s.index = (s.index + 1).min(count.saturating_sub(1));
+                    }
+                }
+                "enter" => {
+                    let index = self.sheet.as_ref().map(|s| s.index).unwrap_or(0);
+                    self.run_sheet_action(index, window, cx);
+                }
+                "escape" => self.sheet = None,
+                _ => {}
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.menu_open {
+            match key {
+                "up" => self.menu_index = self.menu_index.saturating_sub(1),
+                "down" => self.menu_index = (self.menu_index + 1).min(3),
+                "enter" => {
+                    let index = self.menu_index;
+                    self.activate_place(index, window, cx);
+                }
+                "escape" => self.menu_open = false,
+                "1" | "2" | "3" | "4" => {
+                    let index = key.parse::<usize>().unwrap_or(1) - 1;
+                    self.activate_place(index, window, cx);
+                }
+                _ => return,
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if !self.focus.is_focused(window) {
+            // A field has the keyboard (the search box, a picker's filter): its keys are its own. Only down from the
+            // search box leaves it, for the posters.
+            if key == "down" && self.page == Page::Home && self.details.is_none() && self.discover.read(cx).search_focus(cx).is_focused(window) {
+                self.discover.update(cx, |d, cx| d.enter_from_search(window, cx));
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.details.is_some() {
+            if key == "escape" {
+                self.go_back(&GoBack, window, cx);
+                cx.stop_propagation();
+            } else if let "1" | "2" | "3" | "4" | "s" = key {
+                self.shortcut(key, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let used = match key {
+            "left" | "right" | "up" | "down" | "enter" | "escape" => match self.page {
+                Page::Home => {
+                    let used = self.discover.update(cx, |d, cx| d.navigate(key, window, cx));
+                    // A second Escape, with nothing chosen, clears the search.
+                    used || (key == "escape" && self.discover.update(cx, |d, cx| d.clear_search(window, cx)))
+                }
+                Page::Library => self.library.update(cx, |l, cx| l.navigate(key, cx)),
+                Page::Settings => false,
+            },
+            "1" | "2" | "3" | "4" | "s" => {
+                self.shortcut(key, window, cx);
+                true
+            }
+            _ => false,
         };
-        div()
-            .w(px(SIDEBAR_WIDTH))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(14.))
-            .bg(SIDEBAR)
-            .child(item(Page::Search, "search", self.page, cx))
-            .child(item(Page::Library, "library", self.page, cx))
-            .child(item(Page::Settings, "settings", self.page, cx))
-            .into_any_element()
+        if used {
+            cx.stop_propagation();
+        }
     }
 
-    fn library(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn shortcut(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match key {
+            "1" => self.show_page(Page::Home, cx),
+            "2" => self.show_page(Page::Library, cx),
+            "3" => self.open_latest(window, cx),
+            "4" => self.show_page(Page::Settings, cx),
+            "s" => self.focus_search(&FocusSearch, window, cx),
+            _ => {}
+        }
+    }
+
+    /// The menu's places, in order: Home, Library, the newest in Continue Watching, Settings.
+    fn activate_place(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        match index {
+            0 => self.show_page(Page::Home, cx),
+            1 => self.show_page(Page::Library, cx),
+            2 => self.open_latest(window, cx),
+            _ => self.show_page(Page::Settings, cx),
+        }
+    }
+
+    fn toggle_menu(&mut self, _: &ToggleMenu, _: &mut Window, cx: &mut Context<Self>) {
+        if self.player.is_some() {
+            return;
+        }
+        self.menu_open = !self.menu_open;
+        self.menu_index = match (self.details.is_some(), self.page) {
+            (true, _) => 2,
+            (_, Page::Home) => 0,
+            (_, Page::Library) => 1,
+            (_, Page::Settings) => 3,
+        };
+        cx.notify();
+    }
+
+    fn open_sheet(&mut self, preview: MetaPreview, in_continue: bool, cx: &mut Context<Self>) {
+        if self.player.is_some() {
+            return;
+        }
+        self.menu_open = false;
+        self.sheet = Some(Sheet { preview, in_continue, index: 0 });
+        cx.notify();
+    }
+
+    fn sheet_actions(&self, cx: &gpui::App) -> Vec<(SheetAction, String, &'static str, bool)> {
+        let Some(sheet) = &self.sheet else { return Vec::new() };
         let store = self.store.read(cx);
-        let mut items: Vec<_> = store.library.values().filter(|i| i.content_type == "movie").cloned().collect();
-        items.sort_by(|a, b| b.added_at.cmp(&a.added_at));
-        let watched: Vec<bool> = items.iter().map(|i| store.is_watched(&i.content_id)).collect();
-        let width = f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - 88.;
-        let columns = ((width + 20.) / 190.).floor().max(2.);
-        let tile = (width - 20. * (columns - 1.)) / columns;
-        let pixels = (tile * window.scale_factor()) as u32;
-        let tiles: Vec<AnyElement> = items
+        let id = &sheet.preview.id;
+        let mut actions = vec![(SheetAction::Details, "Go to details".to_string(), "info", false)];
+        if sheet.in_continue {
+            actions.push((SheetAction::StartOver, "Start from beginning".into(), "rewind", false));
+            actions.push((SheetAction::Watched, "Mark as watched".into(), "check", false));
+            actions.push((SheetAction::Remove, "Remove from Continue Watching".into(), "trash", true));
+        } else {
+            let watched = store.is_watched(id);
+            actions.push((SheetAction::Watched, if watched { "Mark as unwatched" } else { "Mark as watched" }.into(), "check", false));
+            let in_library = store.in_library(id);
+            actions.push((SheetAction::Library, if in_library { "Remove from library" } else { "Add to library" }.into(), "library", in_library));
+        }
+        actions
+    }
+
+    fn run_sheet_action(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.sheet_actions(cx).get(index).map(|a| a.0) else { return };
+        let Some(sheet) = self.sheet.take() else { return };
+        let preview = sheet.preview;
+        let kind = if preview.kind.is_empty() { "movie".to_string() } else { preview.kind.clone() };
+        match action {
+            SheetAction::Details => self.open(preview, window, cx),
+            SheetAction::StartOver => {
+                self.open(preview, window, cx);
+                if let Some(details) = &self.details {
+                    details.update(cx, |d, cx| {
+                        d.start_over = true;
+                        cx.notify();
+                    });
+                }
+            }
+            SheetAction::Watched => {
+                let id = preview.id.clone();
+                self.store.update(cx, |s, cx| s.toggle_watched(&id, &kind, &preview.name, cx));
+            }
+            SheetAction::Remove => {
+                let id = preview.id.clone();
+                self.store.update(cx, |s, cx| s.remove_progress(&id, cx));
+            }
+            SheetAction::Library => {
+                let item = self.store.read(cx).library.get(&preview.id).cloned().unwrap_or(crate::account::LibraryItem {
+                    content_id: preview.id.clone(),
+                    content_type: kind,
+                    name: Some(preview.name.clone()),
+                    poster: preview.poster.clone(),
+                    poster_shape: Some("POSTER".into()),
+                    background: preview.background.clone(),
+                    logo: None,
+                    description: None,
+                    release_info: preview.release_info.clone().or_else(|| preview.year()),
+                    imdb_rating: preview.imdb_rating.as_deref().and_then(|r| r.parse().ok()),
+                    genres: None,
+                    addon_base_url: None,
+                    added_at: Some(crate::account::now_ms()),
+                });
+                self.store.update(cx, |s, cx| s.toggle_library(item, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The sheet: the window dims, the title's picture comes forward with its name, and its actions below.
+    fn sheet_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sheet = self.sheet.as_ref()?;
+        let actions = self.sheet_actions(cx);
+        let scale = window.scale_factor();
+        let wide = sheet.in_continue;
+        let (width, height) = if wide { (560., 315.) } else { (240., 360.) };
+        let art = if wide {
+            sheet.preview.background.clone().or_else(|| sheet.preview.poster.clone())
+        } else {
+            sheet.preview.poster.clone().or_else(|| sheet.preview.background.clone())
+        };
+        let image = art.and_then(|u| crate::images::get(&u, (width * scale) as u32, cx));
+        let store = self.store.read(cx);
+        let left = store.progress.values().find(|p| p.content_id == sheet.preview.id).filter(|_| wide).map(|p| {
+            let minutes = ((p.duration - p.position).max(0) / 60_000) as i64;
+            if minutes >= 60 { format!("{}h {}m left", minutes / 60, minutes % 60) } else { format!("{minutes}m left") }
+        });
+        let kind = if sheet.preview.kind == "series" { "Series" } else { "Movie" };
+        let chosen = sheet.index;
+        let count = actions.len();
+        let rows: Vec<AnyElement> = actions
             .into_iter()
-            .zip(watched)
             .enumerate()
-            .map(|(i, (item, watched))| {
-                let image = item.poster.as_ref().and_then(|u| images::get(u, pixels, cx));
-                let preview = MetaPreview {
-                    id: item.content_id.clone(),
-                    kind: item.content_type.clone(),
-                    name: item.name.clone().unwrap_or_default(),
-                    poster: item.poster.clone(),
-                    background: item.background.clone(),
-                    release_info: item.release_info.clone(),
-                    year: None,
-                    imdb_rating: None,
-                };
+            .map(|(i, (_, label, icon, danger))| {
+                let color = if danger { gpui::rgb(0xff6b81) } else { gpui::rgb(0xffffff) };
                 div()
-                    .id(("library", i))
-                    .w(px(tile))
+                    .id(("sheet-action", i))
+                    .h(px(52.))
+                    .px(px(20.))
                     .flex()
-                    .flex_col()
-                    .gap(px(6.))
+                    .items_center()
+                    .justify_between()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| this.open(preview.clone(), window, cx)))
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(px(tile * 1.5))
-                            .rounded(px(14.))
-                            .overflow_hidden()
-                            .bg(PLACEHOLDER_TILE)
-                            .when_some(image, |d, image| d.child(img(ImageSource::Render(image)).size_full().rounded(px(14.)).object_fit(ObjectFit::Cover)))
-                            .when(watched, |d| {
-                                d.child(div().absolute().top(px(10.)).right(px(10.)).size(px(26.)).rounded_full().bg(ACCENT).flex().items_center().justify_center().child(ui::icon("check", 15., ON_ACCENT)))
-                            }),
-                    )
-                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).truncate().child(item.name.unwrap_or_default()))
+                    .when(i > 0, |d| d.border_t_1().border_color(gpui::Rgba { r: 1., g: 1., b: 1., a: 0.07 }))
+                    .when(i == chosen, |d| d.bg(MENU_HOVER))
+                    // The card does not clip its corners: its first and last rows round their own.
+                    .when(i == 0, |d| d.rounded_t(px(16.)))
+                    .when(i + 1 == count, |d| d.rounded_b(px(16.)))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if let Some(s) = &mut this.sheet
+                            && s.index != i
+                        {
+                            s.index = i;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| this.run_sheet_action(i, window, cx)))
+                    .child(div().text_size(px(16.)).text_color(color).child(label))
+                    .child(ui::icon(icon, 19., color))
                     .into_any_element()
             })
             .collect();
-        let empty = tiles.is_empty();
+        Some(
+            div()
+                .id("sheet")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.8 })
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(18.))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.sheet = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .w(px(width))
+                        .h(px(height))
+                        .rounded(px(20.))
+                        .bg(PLACEHOLDER_TILE)
+                        .shadow_lg()
+                        .when_some(image, |d, image| {
+                            d.child(gpui::img(gpui::ImageSource::Render(image)).size_full().rounded(px(20.)).object_fit(gpui::ObjectFit::Cover))
+                        })
+                        .when_some(left, |d, left| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(14.))
+                                    .right(px(14.))
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(10.))
+                                    .bg(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.72 })
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(TEXT)
+                                    .child(left),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).child(sheet.preview.name.clone()))
+                        .child(div().text_size(px(14.)).text_color(TEXT2).child(kind)),
+                )
+                .child(
+                    div()
+                        .id("sheet-actions")
+                        .w(px(380.))
+                        .rounded(px(16.))
+                        .overflow_hidden()
+                        .bg(MENU)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(rows),
+                )
+                .with_animation(
+                    "sheet-in",
+                    gpui::Animation::new(std::time::Duration::from_millis(150)).with_easing(gpui::ease_out_quint()),
+                    |sheet, delta| sheet.opacity(delta),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        if self.page != page || self.details.is_some() {
+            self.go_to(page, None, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// The newest movie in Continue Watching, opened.
+    fn open_latest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        let Some((preview, _)) = self.latest(cx) else { return };
+        self.open(preview, window, cx);
+    }
+
+    fn latest(&self, cx: &gpui::App) -> Option<(MetaPreview, String)> {
+        let store = self.store.read(cx);
+        let entry = store.continue_watching().into_iter().next()?;
+        let item = store.library.get(&entry.content_id);
+        let name = item
+            .and_then(|i| i.name.clone())
+            .or_else(|| store.titles.get(&entry.content_id).map(|t| t.0.clone()))
+            .unwrap_or_else(|| entry.content_id.clone());
+        let preview = MetaPreview {
+            id: entry.content_id.clone(),
+            kind: entry.content_type.clone(),
+            name: name.clone(),
+            poster: item.and_then(|i| i.poster.clone()),
+            background: item.and_then(|i| i.background.clone()),
+            release_info: None,
+            year: None,
+            imdb_rating: None,
+        };
+        Some((preview, name))
+    }
+
+    /// The bar across the top, as in HEY: Search on the left, the app and its places in the middle, the profile on the
+    /// right. It is also the window's title bar: drag it to move the window, double-click it to zoom.
+    fn nav_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let stop = |_: &gpui::MouseDownEvent, _: &mut Window, cx: &mut gpui::App| cx.stop_propagation();
+        let store = self.store.read(cx);
+        let profile = store.profiles.iter().find(|p| p.profile_index == store.profile);
+        let initial = profile.and_then(|p| p.name.chars().next()).map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "·".into());
+        let avatar_color = profile
+            .and_then(|p| p.avatar_color_hex.as_deref())
+            .and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok())
+            .map(|v| gpui::rgb(v & 0xffffff))
+            .unwrap_or(gpui::rgb(0x3a3a3c));
+        let here = if self.details.is_some() { None } else { Some(self.page) };
+        let latest = self.latest(cx).map(|(_, name)| name);
+
+        let places: Vec<(&'static str, String, &'static str, Option<Page>)> = vec![
+            ("home", "Home".into(), "1", Some(Page::Home)),
+            ("library", "Library".into(), "2", Some(Page::Library)),
+            ("latest", latest.clone().map(|n| format!("Continue: {n}")).unwrap_or_else(|| "Continue Watching".into()), "3", None),
+            ("settings", "Settings".into(), "4", Some(Page::Settings)),
+        ];
+        let menu = self.menu_open.then(|| {
+            let rows = places.into_iter().enumerate().map(|(index, (id, label, key, page))| {
+                let chosen = index == self.menu_index;
+                let enabled = page.is_some() || latest.is_some();
+                div()
+                    .id(id)
+                    .h(px(40.))
+                    .px(px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .rounded(px(9.))
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if enabled { TEXT } else { TEXT3 })
+                    .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(MENU_HOVER)))
+                    .when(chosen, |d| d.bg(MENU_HOVER))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.menu_index != index {
+                            this.menu_index = index;
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().truncate().child(label))
+                    .child(div().text_size(px(12.)).text_color(TEXT3).child(key))
+                    .on_click(cx.listener(move |this, _, window, cx| match page {
+                        Some(page) => this.show_page(page, cx),
+                        None => this.open_latest(window, cx),
+                    }))
+            });
+            gpui::deferred(
+                div()
+                    .absolute()
+                    .top(px(44.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("places-menu")
+                            .occlude()
+                            .w(px(300.))
+                            .p(px(6.))
+                            .rounded(px(14.))
+                            .bg(MENU)
+                            .shadow_lg()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.menu_open = false;
+                                cx.notify();
+                            }))
+                            .children(rows),
+                    ),
+            )
+            .with_priority(2)
+        });
+        let here_label: String = match here {
+            Some(Page::Home) => "Home".into(),
+            Some(Page::Library) => "Library".into(),
+            Some(Page::Settings) => "Settings".into(),
+            None => self.details.as_ref().map(|d| d.read(cx).title()).unwrap_or_else(|| "Movie".into()),
+        };
+
         div()
-            .id("library-page")
-            .size_full()
-            .overflow_y_scroll()
-            .px(px(44.))
-            .pt(px(36.))
-            .pb(px(40.))
+            .id("nav-bar")
+            .relative()
+            .h(px(52.))
+            .w_full()
+            .flex_none()
             .flex()
-            .flex_col()
-            .gap(px(24.))
-            .child(div().text_size(px(40.)).font_weight(FontWeight::BOLD).text_color(TEXT).child("Library"))
-            .when(empty, |d| d.child(div().text_size(px(15.)).text_color(TEXT3).child("Movies you add or start watching show up here.")))
-            .child(div().flex().flex_wrap().gap(px(20.)).children(tiles))
+            .items_center()
+            .justify_between()
+            .pl(px(92.))
+            .pr(px(18.))
+            .bg(BG)
+            .border_b_1()
+            .border_color(gpui::Rgba { r: 1., g: 1., b: 1., a: 0.06 })
+            .on_mouse_down(MouseButton::Left, |event: &gpui::MouseDownEvent, window, _| {
+                if event.click_count == 2 {
+                    window.titlebar_double_click();
+                } else {
+                    window.start_window_move();
+                }
+            })
+            .child(
+                div()
+                    .id("nav-search")
+                    .h(px(34.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(CHIP))
+                    .on_mouse_down(MouseButton::Left, stop)
+                    .on_click(cx.listener(|this, _, window, cx| this.focus_search(&FocusSearch, window, cx)))
+                    .child(ui::icon("search", 18., TEXT))
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).child("Search")),
+            )
+            .child(
+                div()
+                    .id("nav-profile")
+                    .size(px(32.))
+                    .rounded_full()
+                    .bg(avatar_color)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(TEXT)
+                    .on_mouse_down(MouseButton::Left, stop)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Settings, cx)))
+                    .child(initial),
+            )
+            // The app's name and its places, centered on the window itself: the sides differ in width (the window's
+            // buttons, Search, the profile), so centering between them would lean right.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .relative()
+                            .child(
+                                div()
+                                    .id("nav-places")
+                                    .h(px(34.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(CHIP))
+                                    .when(self.menu_open, |d| d.bg(CHIP))
+                                    .on_mouse_down(MouseButton::Left, stop)
+                                    .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(&ToggleMenu, window, cx)))
+                                    .child(gpui::img("kinora-icon.png").size(px(22.)).flex_none())
+                            .child(div().text_size(px(17.)).font_weight(FontWeight::BOLD).text_color(TEXT).child("Kinora"))
+                                    .child(div().max_w(px(260.)).truncate().text_size(px(15.)).text_color(TEXT3).child(here_label))
+                                    .child(ui::icon("down", 15., TEXT2)),
+                            )
+                            .children(menu),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -349,7 +822,9 @@ impl Render for Shell {
         let root = div().size_full().bg(BG).font_family(FONT).text_color(TEXT).on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
+            .on_action(cx.listener(Self::toggle_menu))
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
                 gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
                 cx.listener(|this, _, window, cx| this.go_back(&GoBack, window, cx)),
@@ -379,24 +854,30 @@ impl Render for Shell {
             details.clone().into_any_element()
         } else {
             match self.page {
-                Page::Search => self.discover.clone().into_any_element(),
-                Page::Library => self.library(window, cx),
+                Page::Home => self.discover.clone().into_any_element(),
+                Page::Library => self.library.clone().into_any_element(),
                 Page::Settings => self.settings(cx),
             }
         };
         let loading = phase == Phase::Loading && self.store.read(cx).addons.is_empty();
+        // A movie's page goes edge to edge: no bar over it (its keys still work), unless the menu is asked for.
+        let immersive = self.details.is_some() && !self.menu_open;
+        let nav = (!immersive).then(|| self.nav_bar(cx));
+        let sheet = self.sheet_view(window, cx);
         root.relative().child(
             div()
                 .size_full()
                 .flex()
-                .child(self.sidebar(cx))
-                .child(div().flex_1().h_full().min_w_0().relative().child(content).when(loading, |d| {
+                .flex_col()
+                .children(nav)
+                .child(div().flex_1().min_h_0().w_full().relative().child(content).when(loading, |d| {
                     d.child(div().absolute().inset_0().flex().items_center().justify_center().bg(BG).text_size(px(15.)).text_color(TEXT3).child("Syncing your Nuvio account…"))
                 }).when_some(self.player_error.clone(), |d, e| {
                     d.child(div().absolute().bottom(px(24.)).left(px(24.)).right(px(24.)).p(px(16.)).rounded(px(12.)).bg(MENU).text_color(DANGER).text_size(px(14.)).child(format!("The player did not start: {e}")))
                 })),
         )
-        .child(ui::title_bar("title-bar"))
+        .when(immersive, |d| d.child(ui::title_bar("title-bar")))
+        .children(sheet)
         .into_any_element()
     }
 }
