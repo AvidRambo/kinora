@@ -372,11 +372,22 @@ impl Discover {
         self.next_skip = Some(0);
         self.rows_shown = 0;
         self.list.reset(2);
-        if let Some(source) = self.current(cx)
-            && source.catalog.requires("genre")
-            && self.genre.as_ref().is_none_or(|g| !source.catalog.genre_options().contains(g))
-        {
-            self.genre = source.catalog.genre_options().into_iter().next();
+        // Another profile (or other addons) may have no catalog of the type chosen before: Movies then, or the first
+        // type there is, rather than an empty screen until a menu is touched.
+        let kinds = self.kinds(cx);
+        if !kinds.is_empty() && !kinds.contains(&self.kind) {
+            self.kind = if kinds.iter().any(|k| k == "movie") { "movie".into() } else { kinds[0].clone() };
+            self.catalog = None;
+            self.genre = None;
+            self.remember();
+        }
+        if let Some(source) = self.current(cx) {
+            let options = source.catalog.genre_options();
+            if source.catalog.requires("genre") && self.genre.as_ref().is_none_or(|g| !options.contains(g)) {
+                self.genre = options.into_iter().next();
+            } else if self.genre.as_ref().is_some_and(|g| !options.is_empty() && !options.contains(g)) {
+                self.genre = None;
+            }
         }
         self.more(cx);
         cx.notify();
