@@ -48,7 +48,7 @@ if [ -n "$windows_notes" ]; then
 **Windows** (64-bit, Windows 10 or later)
 1. Download **Kinora-__VERSION__-windows-x64.zip**, right-click it, **Extract All**, and open **Kinora.exe** in the folder.
 2. Windows SmartScreen may say it protected your PC (Kinora isn't signed yet): click **More info**, then **Run anyway**.
-3. Sign in as on the Mac. Movies play in mpv's own window for now; Kinora's controls still drive it.
+3. Sign in as on the Mac.
 NOTES
 fi
 sed -i '' -e "s/__VERSION__/$version/g" -e "s/__MINOS__/$minos/g" "$notes"

@@ -126,8 +126,8 @@ to install.
 
 Download **Kinora-…-windows-x64.zip** from the same release, right-click it, **Extract All**, and open **Kinora.exe** in
 the folder (64-bit Windows 10 or later). Windows SmartScreen may say it protected your PC, since Kinora isn't signed
-yet: click **More info**, then **Run anyway**. For now a movie plays in mpv's own window, with mpv's controls; Kinora's
-controls still drive it ([#5](https://github.com/AvidRambo/kinora/issues/5)).
+yet: click **More info**, then **Run anyway**. The video plays inside Kinora's window, under Kinora's own controls, as on
+the Mac.
 
 Trailers need yt-dlp: the first trailer you play downloads the official build from yt-dlp's releases, checks it
 against the checksum published alongside it, and keeps it up to date.
