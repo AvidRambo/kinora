@@ -1,0 +1,28 @@
+#!/bin/sh
+# Writes backend.env from the Nuvio.app installed on this Mac: the backend URL, its fallback, and the public anon key
+# the official desktop app is built with (its com.nuvio.app.core.network.SupabaseConfig class).
+set -eu
+app="${1:-/Applications/Nuvio.app}"
+jar=""
+for candidate in "$app"/Contents/app/*.jar; do
+  if unzip -l "$candidate" 2>/dev/null | grep -q 'core/network/SupabaseConfig.class'; then jar="$candidate"; break; fi
+done
+[ -n "$jar" ] || { echo "No Nuvio desktop app found at $app" >&2; exit 1; }
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+unzip -q -o "$jar" 'com/nuvio/app/core/network/SupabaseConfig.class' -d "$work"
+strings -n 8 "$work/com/nuvio/app/core/network/SupabaseConfig.class" > "$work/strings"
+urls=$(grep -E '^https?://' "$work/strings" || true)
+key=$(grep -E '^(eyJ|sb_)' "$work/strings" | head -1 || true)
+primary=$(printf '%s\n' "$urls" | sed -n 1p)
+fallback=$(printf '%s\n' "$urls" | sed -n 2p)
+[ -n "$primary" ] && [ -n "$key" ] || { echo "Could not read the backend from $jar" >&2; exit 1; }
+cd "$(dirname "$0")/.."
+umask 077
+cat > backend.env <<EOF
+# Nuvio's backend, read from $app by script/backend-from-nuvio. Not in git.
+NUVIO_SUPABASE_URL=$primary
+NUVIO_SUPABASE_FALLBACK_URL=$fallback
+NUVIO_SUPABASE_ANON_KEY=$key
+EOF
+echo "Wrote backend.env"

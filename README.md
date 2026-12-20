@@ -1,0 +1,157 @@
+# Nuvio Lite
+
+A small, fast Nuvio client for the Mac. Native Rust, drawn on the GPU with [GPUI](https://github.com/zed-industries/gpui)
+(the UI framework behind the Zed editor), with an mpv player built in.
+
+It signs in to your **Nuvio account** and uses your **Stremio addons**, so your library, Continue Watching and
+watched marks stay in sync with Nuvio on your phone and TV. It does one thing: find a movie and play it, fast.
+
+> Unofficial. Not made by or affiliated with the Nuvio team. It talks to Nuvio's own backend the way the official
+> apps do; see [Backend](#backend).
+
+## Why
+
+[Nuvio](https://nuvio.tv) is a great idea: bring your own sources, get a beautiful library. But the desktop app
+is heavy:
+
+- **309 MB installed**, because it ships a Java runtime. Kotlin Multiplatform and Compose share one codebase of
+  around 3,100 files across Android, iOS, TV and desktop.
+- **Three rendering stacks in one window**: Compose (Skia on the JVM) for the UI, OpenGL for mpv's video, and a
+  `WKWebView` laid over the video for the player's controls.
+- **A long list of features**: profiles and PINs, Trakt, Simkl, MDBList, Usenet and P2P engines, watch parties,
+  a speech-recognition model for subtitle sync, a JavaScript plugin runtime, Discord status, crash reporting, a
+  controller focus engine, 30+ languages…
+
+On a fast Mac it still feels slow: scrolling stutters, screens take a beat, the fans notice.
+
+## The goal: speed
+
+Speed is the feature. Every decision here is checked against it:
+
+| What | Target |
+| --- | --- |
+| Launch to a usable screen | Instant. The last session's data is on disk and shows before the network answers. |
+| Scrolling Discover | The display's full refresh rate (120 Hz on ProMotion). The grid is virtualized: only visible rows exist. |
+| Posters | Appear as they scroll in. Fetched newest-first, so what you are looking at loads before what you scrolled past. |
+| Opening a movie | Details and streams arrive in parallel, each addon as soon as it answers. |
+| Playback | Starts as soon as the stream answers, hardware-decoded (VideoToolbox). |
+| Memory and CPU | Small and flat. No runtime, no web view. 0% CPU when nothing moves. |
+
+## Philosophy
+
+- **Do one thing well.** Movies: search, discover, pick a stream, play. A feature has to earn its place, and
+  "Nuvio has it" is not a reason.
+- **Native all the way down.** One Rust binary, drawn by Metal through GPUI. No JVM, no Electron, no web view.
+- **The player is the product.** libmpv draws into a native layer that GPUI composites under its own UI, so the
+  controls are real UI drawn over full-quality video, not a web page on top of it.
+- **Your data, your account.** No new account and no new server: it uses the Nuvio account you already have, and
+  your addons stay where you configured them.
+- **Few dependencies, each chosen.** GPUI, libmpv, ureq, serde, image. Little else.
+- **Respect the system.** Native text input (accents, dictation), native fullscreen, the title-bar double-click
+  setting, and your mouse's back and forward buttons.
+
+## What it does
+
+- **Search and Discover**: search across every addon that can search. Discover browses one catalog at a time by
+  type, catalog and genre, the way Nuvio's Search screen does, with posters that load as you scroll.
+- **Continue Watching** and **Library**, synced with your Nuvio account.
+- **A movie's page**: backdrop, facts, Play/Resume, watched, library, trailers, and every stream from every addon.
+  Streams can be filtered by addon and quality (4K / 1080p / 720p / SD).
+- **The player**:
+  - mpv with hardware decoding
+  - audio tracks, picked automatically from your Nuvio language preferences (e.g. Latin American Spanish before
+    Castilian)
+  - embedded subtitles, plus OpenSubtitles results from your addons, styled the way your Nuvio settings say
+  - speed, picture fit (fit / fill / stretch), subtitle size and timing, audio timing
+  - a volume slider and fullscreen
+  - progress saved to your account as you watch
+- **Trailers** from YouTube, played in the same player through yt-dlp.
+
+### Keys
+
+| Key | Action |
+| --- | --- |
+| ⌘F | Search |
+| ⌘[ / ⌘] (or the mouse's side buttons) | Back / forward |
+| Space or K | Play / pause |
+| ← → or J L | Back / forward 10 s |
+| ↑ ↓ / M | Volume / mute |
+| F, or double-click the video | Fullscreen |
+| [ ] | Slower / faster |
+| Z X | Subtitles 0.1 s earlier / later |
+| Esc | Close a menu, leave fullscreen, leave the player |
+
+## Build and run
+
+Needs macOS, Rust 1.100 (pinned in `rust-toolchain.toml`), and Homebrew's mpv and yt-dlp:
+
+```sh
+brew install mpv yt-dlp
+script/backend-from-nuvio     # writes backend.env from an installed Nuvio.app (see Backend)
+cargo run --release
+```
+
+Sign in with a code at nuvio.tv/link from a device that's already signed in, or with your email and password.
+
+## Backend
+
+Nuvio's backend is Supabase. The official apps are built with its URL and its public *anon* key, which every copy
+of Nuvio ships with. This repository doesn't include them. `script/backend-from-nuvio` reads them from the
+Nuvio.app installed on your Mac and writes `backend.env` (ignored by git), which `build.rs` puts into the build.
+`backend.env.example` shows the format.
+
+What it sends follows the official desktop app (`NuvioMedia/NuvioDesktop`: `core/auth`, `core/sync`,
+`features/*/sync`): GoTrue for the session, PostgREST RPCs for sync, full pulls on sign-in, and changes since a
+cursor after that.
+
+## How it's built
+
+| Module | What it does |
+| --- | --- |
+| `account` | Sign-in, the session and its refresh, and the sync RPCs |
+| `store` | Profile, addons, library, progress, watched, player preferences: kept on disk per profile, then brought up to date |
+| `addon` | The Stremio addon protocol: manifests, catalogs, meta, streams, subtitles, trailers |
+| `discover` | Search, Continue Watching, and Discover's virtualized poster grid |
+| `details` | A movie's page and its stream list |
+| `player`, `mpv`, `native/video_view.m` | libmpv renders into a `CAOpenGLLayer` in an `NSView`; GPUI composites it as a native view and draws the controls over it |
+| `images` | The poster pipeline: a thread pool, a disk cache, decoding at the size shown, a memory budget that also frees GPU textures |
+| `input`, `ui`, `theme`, `signin`, `shell` | The text field, small parts, colours, sign-in, and the window with its navigation |
+
+Live checks against the real services (ignored by default):
+
+```sh
+cargo test live_link -- --ignored --nocapture
+cargo test live_addons -- --ignored --nocapture
+```
+
+## Status
+
+Early, and used daily by its author.
+
+### Numbers
+
+Both apps were release builds on the same Mac (Apple M2, macOS 27.2) on 2026-12-20, signed in to the same account
+and sitting idle on their main screen after browsing. Memory is the process's physical footprint (`footprint`),
+which is what Activity Monitor's Memory column shows.
+
+| | Nuvio Desktop 1.1.44 | Nuvio Lite 0.1 |
+| --- | --- | --- |
+| Installed size | 309 MB | 13 MB binary, plus Homebrew's libmpv |
+| Memory, idle | **1,102 MB** | **175 MB** |
+| CPU, idle (10 s of samples) | 0.1%, with spikes to 23% | 0.0% |
+| Launch to window | not measured | 0.7 s |
+
+Not yet measured: memory and CPU while playing the same stream in both, and Nuvio's launch time. Nuvio Lite also
+peaks at about 520 MB for a moment at launch, while posters and backdrops are decoded in parallel; making that
+peak smaller is on the list, along with a self-contained `.app` that carries its own mpv.
+
+## Credits
+
+- [GPUI](https://github.com/zed-industries/gpui) (Apache-2.0). The text field started as its `input` example.
+- [mpv](https://mpv.io) and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+- Icons: [Lucide](https://lucide.dev) (ISC), in `assets/icons`.
+- [Nuvio](https://github.com/NuvioMedia), whose apps and addon ecosystem this builds on.
+
+## License
+
+GNU General Public License v3.0 or later. See [LICENSE](LICENSE).

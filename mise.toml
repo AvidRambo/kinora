@@ -1,0 +1,3 @@
+# mise sets Rust for every folder, and that wins over rust-toolchain.toml. GPUI needs 1.100.
+[tools]
+rust = "1.100.0"
