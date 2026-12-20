@@ -125,9 +125,17 @@ impl EventEmitter<DetailsEvent> for Details {}
 
 impl Details {
     pub fn new(store: Entity<Store>, preview: MetaPreview, cx: &mut Context<Self>) -> Self {
-        cx.subscribe(&store, |_, _, event, cx| {
-            if let StoreEvent::Changed = event {
-                cx.notify();
+        cx.subscribe(&store, |this, _, event, cx| match event {
+            StoreEvent::Changed => cx.notify(),
+            // Opened before the addons were here (just after the app opened, or another profile's): what could not be
+            // asked then is asked now.
+            StoreEvent::AddonsChanged => {
+                if this.groups.is_empty() && !this.waiting_for_prefetch {
+                    this.load(cx);
+                } else if this.meta.is_none() {
+                    let (id, kind) = (this.preview.id.clone(), this.kind());
+                    this.store.update(cx, |s, cx| s.prefetch_meta(&id, &kind, cx));
+                }
             }
         })
         .detach();
@@ -848,9 +856,14 @@ impl Render for Details {
                 }
             }
         }
-        let no_streams = !self.waiting_for_prefetch && self.groups.iter().all(|g| !g.loading && g.streams.is_empty());
+        // The addons themselves still on their way (just after the app opened, or another profile's): the streams are
+        // asked for when they come, so this is loading, not "nothing".
+        let addons_loading = self.store.read(cx).addons.is_empty();
+        let no_streams = !addons_loading && !self.waiting_for_prefetch && self.groups.iter().all(|g| !g.loading && g.streams.is_empty());
         // Nothing to show yet: placeholder cards, breathing, where the streams will be.
-        let loading_streams = self.waiting_for_prefetch || (!self.groups.is_empty() && self.groups.iter().all(|g| g.streams.is_empty()) && self.groups.iter().any(|g| g.loading));
+        let loading_streams = addons_loading
+            || self.waiting_for_prefetch
+            || (!self.groups.is_empty() && self.groups.iter().all(|g| g.streams.is_empty()) && self.groups.iter().any(|g| g.loading));
         let hero_top = (f32::from(window.viewport_size().height) * 0.24).max(48.);
         let errors: Vec<String> = self.groups.iter().filter_map(|g| g.error.as_ref().map(|e| format!("{}: {e}", g.addon))).collect();
         let series = kind == "series";

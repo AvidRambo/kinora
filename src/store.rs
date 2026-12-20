@@ -590,11 +590,14 @@ impl Store {
 
     /// A title's details, and its backdrop and logo, fetched ahead of being opened.
     pub fn prefetch_meta(&mut self, id: &str, kind: &str, cx: &mut Context<Self>) {
-        if self.metas.contains_key(id) || !self.metas_asked.insert(id.to_string()) {
+        // No addons yet (the app just opened, or another profile's are loading): nothing to ask, and nothing to mark as
+        // asked, so it is asked once they are here.
+        if self.addons.is_empty() || self.metas.contains_key(id) || !self.metas_asked.insert(id.to_string()) {
             return;
         }
         let addons: Vec<Addon> = self.addons.iter().filter(|a| a.serves("meta", kind, id)).cloned().collect();
         let (id, kind) = (id.to_string(), kind.to_string());
+        let key = id.clone();
         let task = cx.background_spawn(async move { addons.iter().find_map(|a| a.meta(&kind, &id).ok().flatten()) });
         cx.spawn(async move |this, cx| {
             let meta = task.await;
@@ -610,6 +613,9 @@ impl Store {
                     store.fill_tonight(&meta);
                     store.metas.insert(meta.id.clone(), meta);
                     cx.emit(StoreEvent::Changed);
+                } else {
+                    // No addon answered: asked again the next time it is wanted.
+                    store.metas_asked.remove(&key);
                 }
             });
         })
@@ -624,7 +630,7 @@ impl Store {
     /// Every addon's streams for a title, fetched ahead of it being opened (once per ten minutes).
     pub fn prefetch_streams(&mut self, id: &str, kind: &str, cx: &mut Context<Self>) {
         // A series has no streams of its own: its episodes do, and one is chosen on its page.
-        if kind == "series" || self.fresh_streams(id).is_some() || !self.streams_asked.insert(id.to_string()) {
+        if kind == "series" || self.addons.is_empty() || self.fresh_streams(id).is_some() || !self.streams_asked.insert(id.to_string()) {
             return;
         }
         let addons: Vec<Addon> = self.addons.iter().filter(|a| a.serves("stream", kind, id)).cloned().collect();
@@ -653,7 +659,10 @@ impl Store {
             let groups = task.await;
             let _ = this.update(cx, |store, cx| {
                 store.streams_asked.remove(&key);
-                store.streams.insert(key, (Instant::now(), groups));
+                // Nothing asked (no addon serves it): nothing to keep as an answer.
+                if !groups.is_empty() {
+                    store.streams.insert(key, (Instant::now(), groups));
+                }
                 cx.emit(StoreEvent::Changed);
             });
         })
@@ -666,6 +675,9 @@ impl Store {
 
     /// Streams fetched while a title was open, kept for going back to it.
     pub fn keep_streams(&mut self, id: &str, groups: Vec<StreamGroup>) {
+        if groups.is_empty() {
+            return;
+        }
         self.streams.insert(id.to_string(), (Instant::now(), groups));
     }
 
