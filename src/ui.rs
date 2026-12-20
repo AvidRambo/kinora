@@ -41,6 +41,8 @@ impl AssetSource for Assets {
             "icons/rewind.svg" => Some(include_bytes!("../assets/icons/rewind.svg")),
             "icons/forward.svg" => Some(include_bytes!("../assets/icons/forward.svg")),
             "icons/logout.svg" => Some(include_bytes!("../assets/icons/logout.svg")),
+            "icons/moon.svg" => Some(include_bytes!("../assets/icons/moon.svg")),
+            "icons/heart.svg" => Some(include_bytes!("../assets/icons/heart.svg")),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))

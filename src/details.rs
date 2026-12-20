@@ -532,6 +532,21 @@ impl Details {
         self.meta.as_ref().map(|m| m.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| self.preview.name.clone())
     }
 
+    /// The title as For tonight keeps it: what the page showed of it, with its details' artwork when they are here.
+    pub fn pick_preview(&self) -> MetaPreview {
+        let meta = self.meta.as_ref();
+        MetaPreview {
+            id: self.preview.id.clone(),
+            kind: self.kind(),
+            name: self.title(),
+            poster: meta.and_then(|m| m.poster.clone()).or_else(|| self.preview.poster.clone()),
+            background: meta.and_then(|m| m.background.clone()).or_else(|| self.preview.background.clone()),
+            release_info: meta.and_then(|m| m.release_info.clone()).or_else(|| self.preview.release_info.clone()),
+            year: self.preview.year.clone(),
+            imdb_rating: meta.and_then(|m| m.imdb_rating.clone()).or_else(|| self.preview.imdb_rating.clone()),
+        }
+    }
+
     fn library_item(&self) -> LibraryItem {
         let meta = self.meta.as_ref();
         LibraryItem {
@@ -754,9 +769,9 @@ impl Render for Details {
             let rating = m.imdb_rating.clone();
             self.store.update(cx, |s, _| s.note_rating(&m.id, rating.as_deref()));
         }
-        let (watched, progress, in_library, rating) = {
+        let (watched, progress, in_library, rating, picked) = {
             let s = self.store.read(cx);
-            (s.is_watched(&id), s.progress_of(&id).cloned(), s.in_library(&id), s.rating(&id))
+            (s.is_watched(&id), s.progress_of(&id).cloned(), s.in_library(&id), s.rating(&id), s.in_tonight(&id))
         };
 
         let mut facts: Vec<String> = Vec::new();
@@ -925,6 +940,13 @@ impl Render for Details {
                                             })),
                                     )
                                     .child(
+                                        ui::icon_button("tonight", "moon", picked, if picked { "Picked for tonight · click to remove" } else { "Pick for tonight · T" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let preview = this.pick_preview();
+                                                this.store.update(cx, |s, cx| s.toggle_tonight(&preview, cx));
+                                            })),
+                                    )
+                                    .child(
                                         ui::icon_button("library", "library", in_library, if in_library { "In your library · click to remove" } else { "Add to library" })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let item = this.library_item();
@@ -932,7 +954,7 @@ impl Render for Details {
                                             })),
                                     ),
                             )
-                            .when_some(meta.as_ref().and_then(|m| m.description.clone()), |d, text| {
+                            .when_some(meta.as_ref().and_then(|m| m.description.as_deref()).and_then(crate::tonight::story), |d, text| {
                                 d.child(div().max_w(px(680.)).text_size(px(16.)).line_height(px(25.)).text_color(TEXT2).child(text))
                             })
                             .when_some(meta.as_ref().filter(|m| !m.cast.is_empty() || !m.director.is_empty()), |d, m| {

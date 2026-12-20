@@ -122,6 +122,12 @@ pub struct Store {
     /// Names and artwork of what is in progress but not in the library, from the addons.
     pub titles: HashMap<String, (String, Option<String>)>,
     pub player: PlayerPrefs,
+    /// For tonight: the titles picked for the night (src/tonight.rs), and the night they are for.
+    pub tonight: Vec<crate::tonight::Pick>,
+    pub tonight_night: String,
+    /// The pick let go last and where it was, for a few seconds, so it can come back (Undo, or Command-Z).
+    pub removed: Option<(crate::tonight::Pick, usize)>,
+    _forget_removed: Option<Task<()>>,
     /// IMDb ratings by id, from catalogs, the library and lookups; "" for a title that has none.
     ratings: HashMap<String, String>,
     /// IMDb's ratings file, searched on disk, and what was looked up in it (a screen asks every frame).
@@ -166,7 +172,13 @@ impl Store {
         let timer = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(15 * 60)).await;
-                if this.update(cx, |store, cx| store.pull(false, cx)).is_err() {
+                if this
+                    .update(cx, |store, cx| {
+                        store.roll_tonight(cx);
+                        store.pull(false, cx);
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -184,6 +196,10 @@ impl Store {
             episodes_watched: HashMap::new(),
             titles: HashMap::new(),
             player: PlayerPrefs::default(),
+            tonight_night: crate::tonight::night(),
+            tonight: crate::tonight::load(profile, &crate::tonight::night()),
+            removed: None,
+            _forget_removed: None,
             ratings: HashMap::new(),
             imdb: crate::imdb::Ratings::open(),
             imdb_seen: std::cell::RefCell::new(HashMap::new()),
@@ -223,6 +239,8 @@ impl Store {
         let account = self.account.clone();
         cx.background_spawn(async move { account.sign_out() }).detach();
         let _ = std::fs::remove_file(saved_path(self.profile));
+        self.tonight.clear();
+        self.save_tonight();
         self.phase = Phase::SignedOut;
         self.addons.clear();
         self.addon_rows.clear();
@@ -248,6 +266,8 @@ impl Store {
         self.episodes_watched.clear();
         self.cursors = (None, None, None);
         self.load_saved();
+        self.tonight_night = crate::tonight::night();
+        self.tonight = crate::tonight::load(profile, &self.tonight_night);
         self.fetch_manifests(cx);
         self.pull(true, cx);
         cx.emit(StoreEvent::AddonsChanged);
@@ -256,6 +276,7 @@ impl Store {
 
     /// Coming back to the app: the deltas, at most every two minutes.
     pub fn activated(&mut self, cx: &mut Context<Self>) {
+        self.roll_tonight(cx);
         if self.phase == Phase::Ready && self.last_pull.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
             self.pull(false, cx);
         }
@@ -425,6 +446,7 @@ impl Store {
             let _ = this.update(cx, |store, cx| {
                 store.addons = addons;
                 store.look_up_titles(cx);
+                store.complete_tonight(cx);
                 cx.emit(StoreEvent::AddonsChanged);
                 cx.notify();
             });
@@ -585,6 +607,7 @@ impl Store {
                         crate::images::get(url, LOGO_WIDTH, cx);
                     }
                     store.note_rating(&meta.id.clone(), meta.imdb_rating.clone().as_deref());
+                    store.fill_tonight(&meta);
                     store.metas.insert(meta.id.clone(), meta);
                     cx.emit(StoreEvent::Changed);
                 }
@@ -644,6 +667,126 @@ impl Store {
     /// Streams fetched while a title was open, kept for going back to it.
     pub fn keep_streams(&mut self, id: &str, groups: Vec<StreamGroup>) {
         self.streams.insert(id.to_string(), (Instant::now(), groups));
+    }
+
+    // ---- For tonight ----------------------------------------------------------------------------------------
+
+    pub fn in_tonight(&self, id: &str) -> bool {
+        self.tonight.iter().any(|p| p.id == id)
+    }
+
+    /// Picks a title for tonight, or lets it go if it was picked. Its genres, length and story come from its details,
+    /// fetched now if they are not here yet.
+    pub fn toggle_tonight(&mut self, preview: &crate::addon::MetaPreview, cx: &mut Context<Self>) {
+        self.roll_tonight(cx);
+        if let Some(at) = self.tonight.iter().position(|p| p.id == preview.id) {
+            let pick = self.tonight.remove(at);
+            self.keep_removed(pick, at, cx);
+        } else {
+            let mut pick = crate::tonight::Pick::new(preview);
+            match self.metas.get(&pick.id) {
+                Some(meta) => {
+                    pick.fill(meta);
+                }
+                None => self.prefetch_meta(&pick.id, &pick.kind, cx),
+            }
+            self.note_rating(&pick.id, preview.imdb_rating.as_deref());
+            self.tonight.push(pick);
+        }
+        self.save_tonight();
+        cx.emit(StoreEvent::Changed);
+        cx.notify();
+    }
+
+    /// A heart or a pass from the review (None takes it back).
+    pub fn set_verdict(&mut self, id: &str, verdict: Option<crate::tonight::Verdict>, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for pick in self.tonight.iter_mut().filter(|p| p.id == id && p.verdict != verdict) {
+            pick.verdict = verdict;
+            changed = true;
+        }
+        if changed {
+            self.save_tonight();
+            cx.emit(StoreEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    pub fn remove_tonight(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(at) = self.tonight.iter().position(|p| p.id == id) else { return };
+        let pick = self.tonight.remove(at);
+        self.keep_removed(pick, at, cx);
+        self.save_tonight();
+        cx.emit(StoreEvent::Changed);
+        cx.notify();
+    }
+
+    /// A pick let go is kept six seconds, for Undo.
+    fn keep_removed(&mut self, pick: crate::tonight::Pick, at: usize, cx: &mut Context<Self>) {
+        self.removed = Some((pick, at));
+        self._forget_removed = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = this.update(cx, |store, cx| {
+                store.removed = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The pick let go last comes back where it was.
+    pub fn undo_remove(&mut self, cx: &mut Context<Self>) {
+        let Some((pick, at)) = self.removed.take() else { return };
+        self._forget_removed = None;
+        if !self.in_tonight(&pick.id) {
+            self.tonight.insert(at.min(self.tonight.len()), pick);
+            self.save_tonight();
+        }
+        cx.emit(StoreEvent::Changed);
+        cx.notify();
+    }
+
+    /// A new night (it is past 5 in the morning): last night's picks are let go.
+    pub fn roll_tonight(&mut self, cx: &mut Context<Self>) {
+        let night = crate::tonight::night();
+        if night == self.tonight_night {
+            return;
+        }
+        self.tonight_night = night;
+        if !self.tonight.is_empty() {
+            self.tonight.clear();
+            self.save_tonight();
+            cx.emit(StoreEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    /// Asks for the picks' details where they are not here (they are not kept across starts): their genres and story,
+    /// and for the review, their trailers and cast.
+    pub fn complete_tonight(&mut self, cx: &mut Context<Self>) {
+        if self.addons.is_empty() {
+            return;
+        }
+        let missing: Vec<(String, String)> = self.tonight.iter().map(|p| (p.id.clone(), p.kind.clone())).collect();
+        for (id, kind) in missing {
+            match self.metas.get(&id).cloned() {
+                Some(meta) => self.fill_tonight(&meta),
+                None => self.prefetch_meta(&id, &kind, cx),
+            }
+        }
+    }
+
+    fn fill_tonight(&mut self, meta: &crate::addon::MetaDetail) {
+        let mut changed = false;
+        for pick in self.tonight.iter_mut().filter(|p| p.id == meta.id) {
+            changed |= pick.fill(meta);
+        }
+        if changed {
+            self.save_tonight();
+        }
+    }
+
+    fn save_tonight(&self) {
+        crate::tonight::save(self.profile, &self.tonight_night, &self.tonight);
     }
 
     pub fn in_library(&self, id: &str) -> bool {

@@ -55,7 +55,7 @@ Speed is the feature. Every decision here is checked against it:
 ## What it does
 
 - **Made for the keyboard, and quick with the mouse.** A top bar like HEY's; 1–5 go to Home, Library, your
-  latest Continue Watching title, Calendar and Settings; S searches; ⌘K opens the places menu; arrows move through posters
+  latest Continue Watching title, Calendar and Settings, and 6 opens For tonight; S searches; ⌘K opens the places menu; arrows move through posters
   (the page glides to keep the chosen one in view) and Enter opens it. A right click on a title opens its actions:
   details, start over, mark watched, remove from Continue Watching, add to or remove from the library.
 - **Opens instantly.** The poster you rest on is fetched ahead (its details, backdrop and logo, then its streams), and
@@ -76,6 +76,14 @@ Speed is the feature. Every decision here is checked against it:
   them. Arrows move by day and week, Enter opens the day's first title, Esc goes back to today. Y switches to the
   **year**: twelve months at a glance, each day with a release a small round poster (hover for the titles, click to
   open that day), and beside it the chosen month's releases. It goes back to the start of last year.
+- **For tonight**: pick titles while you browse (T on a poster, the moon on it or on a movie's page, or a right click)
+  and they gather in a shelf at the bottom of the window, which unfolds into the picks when the pointer rests on it,
+  best first, with their ratings and genres. **Review together** (6, or a click on the shelf) floats over the window: a
+  deck of the picks to go back and forth through (arrows, the buttons, or a swipe on the trackpad), each with its
+  rating, how many rated it, its genres, story and cast, and its trailer playing beside it. A heart (↑) or a pass (↓)
+  on each leaves a shortlist at the end. "Best" weighs a rating by how many voted, as IMDb's own top lists do, so an
+  8.4 from 300 people doesn't beat an 8.1 from 800,000. Picks last the night: they are let go at 5 in the morning,
+  and they stay on this computer.
 - **The player**:
   - mpv with hardware decoding
   - audio tracks, picked automatically from your Nuvio language preferences (e.g. Latin American Spanish before
@@ -84,7 +92,8 @@ Speed is the feature. Every decision here is checked against it:
   - speed, picture fit (fit / fill / stretch), subtitle size and timing, audio timing
   - a volume slider and fullscreen
   - progress saved to your account as you watch
-- **Trailers** from YouTube, played in the same player through yt-dlp.
+- **Trailers** from YouTube, played in the same player through yt-dlp. In For tonight's review they play beside the deck,
+  their streams found ahead for the cards around the one in front, so each starts in under a second.
 - **IMDb ratings and vote counts everywhere** (posters, Continue Watching, Library, a movie's page), e.g. "7.9 · 46k".
   They come from IMDb's own daily file, which Kinora fetches once a day (about 9 MB, 1.75 million titles) and searches on
   disk: no lookups while you scroll, and next to no memory. Posters that already have ratings drawn on them get no
@@ -95,7 +104,7 @@ Speed is the feature. Every decision here is checked against it:
 | Key | Action |
 | --- | --- |
 | S or ⌘F | Search |
-| ⌘K | The places menu (↑ ↓ Enter, 1–5) |
+| ⌘K | The places menu (↑ ↓ Enter, 1–6) |
 | ← → ↑ ↓, Enter | Move through posters, open the chosen one (in the Calendar: days and weeks) |
 | Right click | A title's actions |
 | ⌘[ / ⌘] (or the mouse's side buttons) | Back / forward (not in the player) |
@@ -106,8 +115,13 @@ Speed is the feature. Every decision here is checked against it:
 | [ ] | Slower / faster |
 | Z X | Subtitles 0.1 s earlier / later |
 | Y | Calendar: month or year |
+| T | Pick the chosen poster (or the open movie) for tonight, or let it go |
+| 6 | For tonight's review |
+| ← → / ↑ ↓ | In the review: back and forth / a heart or a pass |
+| Space / M | In the review: pause the trailer / mute it |
+| ⌘Z | Bring back the pick just let go |
 | 1 2 3 4 5 | Home, Library, your latest Continue Watching title, Calendar, Settings (not while typing, not in the player) |
-| Esc | Leave the search field (again: clear the search), close a menu, leave fullscreen, leave the player |
+| Esc | Leave the search field (again: clear the search), close a menu or the review, leave fullscreen, leave the player |
 
 ## Install
 
@@ -167,6 +181,7 @@ cursor after that.
 | `discover` | Search, Continue Watching, and Discover's virtualized poster grid |
 | `details` | A movie's page and its stream list |
 | `calendar` | Upcoming episodes and releases from the library: Nuvio's synced calendar, filled in from the addons |
+| `tonight` | For tonight: the picks (kept until 5 in the morning), the shelf, and the review with its trailers |
 | `player`, `mpv`, `native/video_view.m` | libmpv renders into a `CAOpenGLLayer` in an `NSView`; GPUI composites it as a native view and draws the controls over it |
 | `images` | The poster pipeline: a thread pool, a disk cache, decoding at the size shown, a memory budget that also frees GPU textures |
 | `input`, `ui`, `theme`, `signin`, `shell` | The text field, small parts, colours, sign-in, and the window with its navigation |

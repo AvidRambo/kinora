@@ -110,6 +110,11 @@ impl Library {
         }
     }
 
+    /// The poster the keyboard or the pointer has chosen.
+    pub fn chosen_preview(&self) -> Option<MetaPreview> {
+        self.chosen.and_then(|i| self.items.get(i)).map(Self::preview)
+    }
+
     /// An arrow, Enter or Escape here. True when used.
     pub fn navigate(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         let count = self.items.len();
@@ -232,6 +237,13 @@ impl Library {
                         progress,
                         rating,
                         chosen: self.chosen == Some(index),
+                        tonight: Some(grid::TonightMark {
+                            picked: self.store.read(cx).in_tonight(&item.content_id),
+                            toggle: {
+                                let (store, preview) = (self.store.clone(), preview.clone());
+                                std::rc::Rc::new(move |_, cx| store.update(cx, |s, cx| s.toggle_tonight(&preview, cx)))
+                            },
+                        }),
                     },
                 )
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
@@ -276,7 +288,8 @@ impl Render for Library {
                     } else if index <= this.shown.0 {
                         this.row(index - 1, window, cx)
                     } else {
-                        div().h(px(40.)).into_any_element()
+                        // Room under the last row for For tonight's shelf, which floats over the bottom of the window.
+                        div().h(px(if this.store.read(cx).tonight.is_empty() { 40. } else { 120. })).into_any_element()
                     }
                 }),
             )

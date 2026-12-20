@@ -24,6 +24,7 @@ mod shell;
 mod signin;
 mod store;
 mod theme;
+mod tonight;
 mod ui;
 mod video_host;
 mod ytdlp;

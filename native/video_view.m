@@ -40,7 +40,9 @@ static void on_mpv_update(void *ctx) {
         self.opaque = YES;
         self.needsDisplayOnBoundsChange = YES;
         self.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-        self.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        // No autoresizing of its own: it is the view's backing layer, which AppKit keeps the view's size. Resizing it
+        // with its superlayer too made it grow when GPUI placed the view's clipping container, so a video smaller than
+        // the window drew too tall, its top cut off and black under it.
     }
     return self;
 }
@@ -96,14 +98,18 @@ static void on_mpv_update(void *ctx) {
     CGLSetCurrentContext(ctx);
     GLint fbo = 0;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
-    GLint viewport[4] = {0, 0, 0, 0};
-    glGetIntegerv(GL_VIEWPORT, viewport);
-    int width = viewport[2], height = viewport[3];
+    // The layer's own size, every frame: the viewport the context comes with can keep the size the view was created
+    // at (640 by 360) after the view is placed smaller, which drew the picture too big and cropped.
+    CGSize size = self.bounds.size;
+    int width = (int)lround(size.width * self.contentsScale);
+    int height = (int)lround(size.height * self.contentsScale);
     if (width <= 0 || height <= 0) {
-        CGSize size = self.bounds.size;
-        width = (int)(size.width * self.contentsScale);
-        height = (int)(size.height * self.contentsScale);
+        GLint viewport[4] = {0, 0, 0, 0};
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        width = viewport[2];
+        height = viewport[3];
     }
+    glViewport(0, 0, width, height);
     if (self.renderContext && width > 0 && height > 0) {
         // Ask mpv whether a frame is due; with advanced control the render call must be made when it is.
         (void)mpv_render_context_update(self.renderContext);

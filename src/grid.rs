@@ -138,6 +138,14 @@ pub struct Tile {
     pub progress: Option<f32>,
     pub rating: Option<Rating>,
     pub chosen: bool,
+    /// The moon in the corner that picks the title for tonight: shown while the pointer is on the poster, and for
+    /// good once it is picked.
+    pub tonight: Option<TonightMark>,
+}
+
+pub struct TonightMark {
+    pub picked: bool,
+    pub toggle: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
 /// A poster with its title and year, the IMDb badge, the watched mark and the progress bar, and the ring when it is
@@ -146,6 +154,7 @@ pub fn poster(id: impl Into<ElementId>, tile: Tile) -> Stateful<Div> {
     let height = tile.width * 1.5;
     div()
         .id(id)
+        .group("poster")
         .relative()
         .w(px(tile.width))
         .flex_none()
@@ -195,6 +204,35 @@ pub fn poster(id: impl Into<ElementId>, tile: Tile) -> Stateful<Div> {
                             .rounded_full()
                             .bg(gpui::Rgba { r: 1., g: 1., b: 1., a: 0.28 })
                             .child(div().h_full().w(relative(fraction)).rounded_full().bg(ACCENT)),
+                    )
+                })
+                .when_some(tile.tonight, |d, mark| {
+                    let picked = mark.picked;
+                    d.child(
+                        div()
+                            .id("tonight-mark")
+                            .absolute()
+                            .top(px(10.))
+                            .left(px(10.))
+                            .size(px(30.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(picked, |d| d.bg(ACCENT).hover(|s| s.opacity(0.85)))
+                            .when(!picked, |d| {
+                                d.bg(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.66 })
+                                    .opacity(0.)
+                                    .group_hover("poster", |s| s.opacity(1.))
+                                    .hover(|s| s.bg(gpui::Rgba { r: 0.2, g: 0.2, b: 0.22, a: 0.9 }))
+                            })
+                            .tooltip(ui::tooltip(if picked { "Picked for tonight · T to remove" } else { "Pick for tonight · T" }))
+                            .on_mouse_down(gpui::MouseButton::Left, ui::stop)
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                (mark.toggle)(window, cx);
+                            })
+                            .child(ui::icon("moon", 15., if picked { ON_ACCENT } else { TEXT })),
                     )
                 })
                 .when(tile.chosen, |d| d.child(ring(14.))),

@@ -17,6 +17,7 @@ use crate::{
     signin::SignIn,
     store::{Phase, Store},
     theme::*,
+    tonight::{Shelf, TonightEvent, TonightPage},
     ui,
 };
 
@@ -42,6 +43,7 @@ enum SheetAction {
     Watched,
     Remove,
     Library,
+    Tonight,
 }
 
 pub struct Shell {
@@ -64,6 +66,13 @@ pub struct Shell {
     menu_index: usize,
     library: Entity<Library>,
     calendar: Entity<Calendar>,
+    /// For tonight: its page, and the shelf of picks at the window's bottom right.
+    tonight: Entity<TonightPage>,
+    shelf: Entity<Shelf>,
+    /// For tonight's review, open over everything (6, or a click on the shelf).
+    review_open: bool,
+    /// The review is on screen (not under the player): its trailer may play.
+    reviewing: bool,
     sheet: Option<Sheet>,
     /// The window's background is transparent (Windows, while the video plays under it).
     see_through: bool,
@@ -75,7 +84,17 @@ impl Shell {
         let discover = cx.new(|cx| Discover::new(store.clone(), window, cx));
         let library = cx.new(|cx| Library::new(store.clone(), cx));
         let calendar = cx.new(|cx| Calendar::new(store.clone(), cx));
+        let tonight = cx.new(|cx| TonightPage::new(store.clone(), cx));
+        let shelf = cx.new(|cx| Shelf::new(store.clone(), cx));
+        let on_tonight = |this: &mut Shell, event: &TonightEvent, window: &mut Window, cx: &mut Context<Shell>| match event {
+            TonightEvent::Open(preview) => this.open(preview.clone(), window, cx),
+            TonightEvent::Actions(preview) => this.open_sheet(preview.clone(), false, cx),
+            TonightEvent::Review => this.open_review(window, cx),
+            TonightEvent::Play(request) => this.play_request(request, window, cx),
+        };
         let subscriptions = vec![
+            cx.subscribe_in(&tonight, window, move |this, _, event, window, cx| on_tonight(this, event, window, cx)),
+            cx.subscribe_in(&shelf, window, move |this, _, event, window, cx| on_tonight(this, event, window, cx)),
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe_in(&discover, window, |this, _, event, window, cx| match event {
                 DiscoverEvent::Open(preview) => this.open(preview.clone(), window, cx),
@@ -140,6 +159,10 @@ impl Shell {
             menu_index: 0,
             library,
             calendar,
+            tonight,
+            shelf,
+            review_open: false,
+            reviewing: false,
             sheet: None,
             see_through: false,
             _subscriptions: subscriptions,
@@ -147,32 +170,36 @@ impl Shell {
     }
 
     fn open(&mut self, preview: MetaPreview, window: &mut Window, cx: &mut Context<Self>) {
+        self.review_open = false;
         let store = self.store.clone();
         let details = cx.new(|cx| Details::new(store, preview, cx));
         cx.subscribe_in(&details, window, |this, _, event, window, cx| match event {
             DetailsEvent::Back => this.go_back(&GoBack, window, cx),
-            DetailsEvent::Play(request) => {
-                // Windows: the video's child window first, for mpv to draw in (src/video_host.rs).
-                let host = crate::video_host::VideoHost::new(window);
-                let wid = host.as_ref().map(|h| h.wid());
-                match crate::player::start(request, &this.store.read(cx).player.clone(), wid) {
-                Ok(mpv) => {
-                    let store = this.store.clone();
-                    let request = request.clone();
-                    let player = cx.new(|cx| Player::new(store, request, mpv, host, window, cx));
-                    this.player_error = None;
-                    this.play_entity(player, cx);
-                }
-                Err(error) => {
-                    this.player_error = Some(format!("{error:#}"));
-                    cx.notify();
-                }
-                }
-            }
+            DetailsEvent::Play(request) => this.play_request(request, window, cx),
         })
         .detach();
         self.go_to(self.page, Some(details), cx);
         window.focus(&self.focus, cx);
+    }
+
+    /// Starts the player with a stream (or a trailer).
+    fn play_request(&mut self, request: &crate::details::PlayRequest, window: &mut Window, cx: &mut Context<Self>) {
+        // Windows: the video's child window first, for mpv to draw in (src/video_host.rs).
+        let host = crate::video_host::VideoHost::new(window);
+        let wid = host.as_ref().map(|h| h.wid());
+        match crate::player::start(request, &self.store.read(cx).player.clone(), wid) {
+            Ok(mpv) => {
+                let store = self.store.clone();
+                let request = request.clone();
+                let player = cx.new(|cx| Player::new(store, request, mpv, host, window, cx));
+                self.player_error = None;
+                self.play_entity(player, cx);
+            }
+            Err(error) => {
+                self.player_error = Some(format!("{error:#}"));
+                cx.notify();
+            }
+        }
     }
 
     /// Shows a screen (and a movie over it) and remembers it, dropping whatever was ahead.
@@ -259,6 +286,18 @@ impl Shell {
     /// a stray key must not take the movie away.
     fn key_down(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        // Command-Z brings back the pick just let go (not while a field has the keyboard: there it is the field's).
+        if keystroke.key == "z"
+            && keystroke.modifiers.secondary(cx)
+            && !keystroke.modifiers.shift
+            && self.player.is_none()
+            && self.store.read(cx).removed.is_some()
+            && (self.focus.is_focused(window) || self.review_open)
+        {
+            self.store.update(cx, |s, cx| s.undo_remove(cx));
+            cx.stop_propagation();
+            return;
+        }
         if keystroke.modifiers.modified() || self.player.is_some() || self.store.read(cx).phase == Phase::SignedOut {
             return;
         }
@@ -287,16 +326,35 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        if self.review_open {
+            // The review has the keyboard; Escape (when it has nothing of its own to undo) and 6 close it, and the
+            // places' keys close it on the way to their place.
+            match key {
+                "6" => self.close_review(cx),
+                "1" | "2" | "3" | "4" | "5" | "s" => {
+                    self.close_review(cx);
+                    self.shortcut(key, window, cx);
+                }
+                _ => {
+                    let used = self.tonight.update(cx, |t, cx| t.navigate(key, window, cx));
+                    if !used && key == "escape" {
+                        self.close_review(cx);
+                    }
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.menu_open {
             match key {
                 "up" => self.menu_index = self.menu_index.saturating_sub(1),
-                "down" => self.menu_index = (self.menu_index + 1).min(4),
+                "down" => self.menu_index = (self.menu_index + 1).min(5),
                 "enter" => {
                     let index = self.menu_index;
                     self.activate_place(index, window, cx);
                 }
                 "escape" => self.menu_open = false,
-                "1" | "2" | "3" | "4" | "5" => {
+                "1" | "2" | "3" | "4" | "5" | "6" => {
                     let index = key.parse::<usize>().unwrap_or(1) - 1;
                     self.activate_place(index, window, cx);
                 }
@@ -319,8 +377,10 @@ impl Shell {
             if key == "escape" {
                 self.go_back(&GoBack, window, cx);
                 cx.stop_propagation();
-            } else if let "1" | "2" | "3" | "4" | "5" | "s" = key {
+            } else if let "1" | "2" | "3" | "4" | "5" | "6" | "s" = key {
                 self.shortcut(key, window, cx);
+                cx.stop_propagation();
+            } else if key == "t" && self.toggle_tonight(window, cx) {
                 cx.stop_propagation();
             }
             return;
@@ -336,7 +396,8 @@ impl Shell {
                 Page::Calendar => self.calendar.update(cx, |c, cx| c.navigate(key, cx)),
                 Page::Settings => false,
             },
-            "1" | "2" | "3" | "4" | "5" | "s" => {
+            "t" => self.toggle_tonight(window, cx),
+            "1" | "2" | "3" | "4" | "5" | "6" | "s" => {
                 self.shortcut(key, window, cx);
                 true
             }
@@ -355,6 +416,7 @@ impl Shell {
             "3" => self.open_latest(window, cx),
             "4" => self.show_page(Page::Calendar, cx),
             "5" => self.show_page(Page::Settings, cx),
+            "6" => self.open_review(window, cx),
             "s" => self.focus_search(&FocusSearch, window, cx),
             _ => {}
         }
@@ -368,8 +430,133 @@ impl Shell {
             1 => self.show_page(Page::Library, cx),
             2 => self.open_latest(window, cx),
             3 => self.show_page(Page::Calendar, cx),
-            _ => self.show_page(Page::Settings, cx),
+            4 => self.show_page(Page::Settings, cx),
+            _ => self.open_review(window, cx),
         }
+    }
+
+    /// For tonight's review, over whatever is on screen; closing it comes back to exactly that.
+    fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        self.sheet = None;
+        self.review_open = true;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn close_review(&mut self, cx: &mut Context<Self>) {
+        if self.review_open {
+            self.review_open = false;
+            cx.notify();
+        }
+    }
+
+    /// A pick just let go, for a few seconds, where the shelf is not there to say it: its name, and Undo (Command-Z).
+    fn undo_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (pick, _) = self.store.read(cx).removed.clone()?;
+        let bottom = 28.;
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(bottom))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("undo-notice")
+                        .occlude()
+                        .h(px(44.))
+                        .pl(px(16.))
+                        .pr(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .rounded(px(14.))
+                        .bg(MENU)
+                        .border_1()
+                        .border_color(gpui::Rgba { r: 1., g: 1., b: 1., a: 0.09 })
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(ui::icon("moon", 14., TEXT2))
+                        .child(div().max_w(px(320.)).truncate().text_size(px(14.)).text_color(TEXT).child(format!("Removed “{}” from tonight", pick.name)))
+                        .child(
+                            div()
+                                .id("undo")
+                                .h(px(32.))
+                                .px(px(12.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .rounded(px(10.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(MENU_HOVER))
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(TEXT)
+                                .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.undo_remove(cx))))
+                                .child("Undo")
+                                .child(ui::key_hint(if cfg!(target_os = "macos") { "⌘Z" } else { "Ctrl+Z" })),
+                        )
+                        .with_animation(
+                            "undo-in",
+                            gpui::Animation::new(std::time::Duration::from_millis(180)).with_easing(gpui::ease_out_quint()),
+                            |d, t| d.opacity(t).mt(px(10. * (1. - t))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The review, over the window: the app dimmed behind it, a way out at the top right.
+    fn review_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("review")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.82 })
+            // A click around what floats closes it, as the sheet does.
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_review(cx)))
+            .child(self.tonight.clone())
+            // The window still moves by its top edge, and its buttons stay clear.
+            .child(ui::title_bar("review-title-bar"))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(16.))
+                    .right(px(18.))
+                    .child(
+                        ui::round_button("review-close", "close", 38.)
+                            .bg(CHIP)
+                            .tooltip(ui::tooltip("Close · Esc"))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_review(cx))),
+                    ),
+            )
+            .with_animation(
+                "review-in",
+                gpui::Animation::new(std::time::Duration::from_millis(180)).with_easing(gpui::ease_out_quint()),
+                |d, t| d.opacity(t),
+            )
+            .into_any_element()
+    }
+
+    /// T: picks the title in front (the chosen poster, or the open movie) for tonight, or lets it go. On For tonight's
+    /// own page, lets the chosen one go.
+    fn toggle_tonight(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        let preview = if let Some(details) = &self.details {
+            Some(details.read(cx).pick_preview())
+        } else {
+            match self.page {
+                Page::Home => self.discover.read(cx).chosen_preview(cx),
+                Page::Library => self.library.read(cx).chosen_preview(),
+                Page::Calendar | Page::Settings => None,
+            }
+        };
+        let Some(preview) = preview else { return false };
+        self.store.update(cx, |s, cx| s.toggle_tonight(&preview, cx));
+        true
     }
 
     fn toggle_menu(&mut self, _: &ToggleMenu, _: &mut Window, cx: &mut Context<Self>) {
@@ -401,6 +588,8 @@ impl Shell {
         let store = self.store.read(cx);
         let id = &sheet.preview.id;
         let mut actions = vec![(SheetAction::Details, "Go to details".to_string(), "info", false)];
+        let picked = store.in_tonight(id);
+        actions.push((SheetAction::Tonight, if picked { "Remove from tonight" } else { "Pick for tonight" }.into(), "moon", false));
         if sheet.in_continue {
             actions.push((SheetAction::StartOver, "Start from beginning".into(), "rewind", false));
             actions.push((SheetAction::Watched, "Mark as watched".into(), "check", false));
@@ -433,6 +622,9 @@ impl Shell {
             SheetAction::Watched => {
                 let id = preview.id.clone();
                 self.store.update(cx, |s, cx| s.toggle_watched(&id, &kind, &preview.name, cx));
+            }
+            SheetAction::Tonight => {
+                self.store.update(cx, |s, cx| s.toggle_tonight(&preview, cx));
             }
             SheetAction::Remove => {
                 let id = preview.id.clone();
@@ -587,6 +779,7 @@ impl Shell {
 
     fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.menu_open = false;
+        self.review_open = false;
         if self.page != page || self.details.is_some() {
             self.go_to(page, None, cx);
         } else {
@@ -643,11 +836,12 @@ impl Shell {
             ("latest", latest.clone().map(|n| format!("Continue: {n}")).unwrap_or_else(|| "Continue Watching".into()), "3", None),
             ("calendar", "Calendar".into(), "4", Some(Page::Calendar)),
             ("settings", "Settings".into(), "5", Some(Page::Settings)),
+            ("tonight", "For tonight".into(), "6", None),
         ];
         let menu = self.menu_open.then(|| {
-            let rows = places.into_iter().enumerate().map(|(index, (id, label, key, page))| {
+            let rows = places.into_iter().enumerate().map(|(index, (id, label, key, _page))| {
                 let chosen = index == self.menu_index;
-                let enabled = page.is_some() || latest.is_some();
+                let enabled = id != "latest" || latest.is_some();
                 div()
                     .id(id)
                     .h(px(40.))
@@ -670,10 +864,7 @@ impl Shell {
                     }))
                     .child(div().truncate().child(label))
                     .child(div().text_size(px(12.)).text_color(TEXT3).child(key))
-                    .on_click(cx.listener(move |this, _, window, cx| match page {
-                        Some(page) => this.show_page(page, cx),
-                        None => this.open_latest(window, cx),
-                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| this.activate_place(index, window, cx)))
             });
             gpui::deferred(
                 div()
@@ -919,6 +1110,16 @@ impl Render for Shell {
         }
         self.signin = None;
 
+        // The review's trailer plays while the review is on screen: not under the player, not once it is closed.
+        let reviewing = self.review_open && self.player.is_none();
+        if reviewing != self.reviewing {
+            self.reviewing = reviewing;
+            if reviewing {
+                self.tonight.update(cx, |t, cx| t.opened(window, cx));
+            } else {
+                self.tonight.update(cx, |t, _| t.hidden());
+            }
+        }
         if let Some(player) = self.player.clone() {
             return root.child(player).into_any_element();
         }
@@ -933,6 +1134,14 @@ impl Render for Shell {
                 Page::Settings => self.settings(cx),
             }
         };
+        // The shelf of tonight's picks, at the bottom in the middle: over the posters it gathers from and over a movie's
+        // page (where the moon picks it); not over the Calendar (its months fill the window), Settings or the review.
+        let shelf = (!self.review_open && (self.details.is_some() || matches!(self.page, Page::Home | Page::Library)))
+            .then(|| div().absolute().bottom(px(22.)).left_0().right_0().flex().justify_center().child(self.shelf.clone()));
+        let review = self.review_open.then(|| self.review_view(cx));
+        // The shelf says it itself when it shows; elsewhere (the review, the last pick gone) a notice of its own.
+        let shelf_says_it = shelf.is_some() && !self.store.read(cx).tonight.is_empty();
+        let undo = (!shelf_says_it).then(|| self.undo_notice(cx)).flatten();
         let loading = phase == Phase::Loading && self.store.read(cx).addons.is_empty();
         // A movie's page goes edge to edge: no bar over it (its keys still work), unless the menu is asked for.
         let immersive = self.details.is_some() && !self.menu_open;
@@ -948,9 +1157,11 @@ impl Render for Shell {
                     d.child(div().absolute().inset_0().flex().items_center().justify_center().bg(BG).text_size(px(15.)).text_color(TEXT3).child("Syncing your Nuvio account…"))
                 }).when_some(self.player_error.clone(), |d, e| {
                     d.child(div().absolute().bottom(px(24.)).left(px(24.)).right(px(24.)).p(px(16.)).rounded(px(12.)).bg(MENU).text_color(DANGER).text_size(px(14.)).child(format!("The player did not start: {e}")))
-                })),
+                }).children(shelf)),
         )
         .when(immersive, |d| d.child(ui::title_bar("title-bar")))
+        .children(review)
+        .children(undo)
         .children(sheet)
         .into_any_element()
     }

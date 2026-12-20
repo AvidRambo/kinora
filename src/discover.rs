@@ -215,6 +215,14 @@ impl Discover {
         true
     }
 
+    /// The poster the keyboard or the pointer has chosen.
+    pub fn chosen_preview(&self, cx: &App) -> Option<MetaPreview> {
+        match self.chosen? {
+            Chosen::Grid(i) => self.items.get(i).cloned(),
+            Chosen::Continue(i) => self.continue_preview(i, cx),
+        }
+    }
+
     /// Down from the search box: the keyboard goes to the posters.
     pub fn enter_from_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
@@ -866,6 +874,13 @@ impl Discover {
                         progress,
                         rating,
                         chosen: self.chosen == Some(Chosen::Grid(index)),
+                        tonight: Some(crate::grid::TonightMark {
+                            picked: self.store.read(cx).in_tonight(&item.id),
+                            toggle: {
+                                let (store, item) = (self.store.clone(), item.clone());
+                                std::rc::Rc::new(move |_, cx| store.update(cx, |s, cx| s.toggle_tonight(&item, cx)))
+                            },
+                        }),
                     },
                 )
                 .on_mouse_move(cx.listener(move |this, _, _, cx| this.point_at(Chosen::Grid(index), cx)))
@@ -884,7 +899,9 @@ impl Discover {
         div().px(px(PAD)).pt(px(4.)).pb(px(GAP)).flex().gap(px(GAP)).children(tiles).into_any_element()
     }
 
-    fn footer(&self) -> AnyElement {
+    fn footer(&self, cx: &App) -> AnyElement {
+        // Room under the last row for For tonight's shelf, which floats over the bottom of the window.
+        let shelf = !self.store.read(cx).tonight.is_empty();
         let note: Option<String> = if let Some(e) = &self.error {
             Some(e.clone())
         } else if self.loading || (self.next_skip.is_some() && self.items.is_empty()) {
@@ -895,7 +912,8 @@ impl Discover {
             None
         };
         div()
-            .h(px(80.))
+            .h(px(if shelf { 150. } else { 80. }))
+            .pb(px(if shelf { 70. } else { 0. }))
             .px(px(PAD))
             .flex()
             .items_center()
@@ -953,7 +971,7 @@ impl Render for Discover {
                     } else if index <= this.rows_shown {
                         this.row(index - 1, window, cx)
                     } else {
-                        this.footer()
+                        this.footer(cx)
                     }
                 }),
             )
