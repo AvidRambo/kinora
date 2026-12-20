@@ -15,7 +15,7 @@ pub fn agent() -> &'static ureq::Agent {
             .timeout_global(Some(Duration::from_secs(25)))
             .timeout_connect(Some(Duration::from_secs(8)))
             .http_status_as_error(false)
-            .user_agent("NuvioLite/0.1")
+            .user_agent("Kinora/0.1")
             .build()
             .new_agent()
     })

@@ -134,11 +134,7 @@ pub fn start(request: &PlayRequest, prefs: &PlayerPrefs) -> anyhow::Result<Mpv> 
     }
     let header_fields = headers.join(",");
     // Trailers come from YouTube through yt-dlp; an app opened from the Finder has no Homebrew in its PATH.
-    let ytdl_path = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).exists())
-        .map(|p| format!("ytdl_hook-ytdl_path={p}"))
-        .unwrap_or_default();
+    let ytdl_path = crate::ytdlp::ready().map(|p| format!("ytdl_hook-ytdl_path={}", p.display())).unwrap_or_default();
     // Nuvio's sizes are phone points; mpv's are in a 720-line frame.
     let font_size = format!("{}", prefs.subtitle_size * 5 / 2);
     let outline = format!("{}", (prefs.subtitle_outline as f64 * 1.25).max(0.));

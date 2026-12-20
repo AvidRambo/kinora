@@ -18,7 +18,7 @@ use crate::net;
 const URL: Option<&str> = option_env!("NUVIO_SUPABASE_URL");
 const FALLBACK_URL: Option<&str> = option_env!("NUVIO_SUPABASE_FALLBACK_URL");
 const ANON_KEY: Option<&str> = option_env!("NUVIO_SUPABASE_ANON_KEY");
-const USER_AGENT: &str = "NuvioLite/0.1";
+const USER_AGENT: &str = "Kinora/0.1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
@@ -190,10 +190,10 @@ pub fn now_ms() -> i64 {
 }
 
 pub fn data_dir() -> PathBuf {
-    // NUVIO_LITE_HOME: another folder for the session and the saved data (measuring a release build with the
+    // KINORA_HOME: another folder for the session and the saved data (measuring a release build with the
     // development copy's sign-in, say). Never two running copies on one folder: they would share one session.
-    let dir = std::env::var_os("NUVIO_LITE_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        dirs::data_dir().unwrap_or_else(std::env::temp_dir).join(if cfg!(debug_assertions) { "Nuvio Lite Dev" } else { "Nuvio Lite" })
+    let dir = std::env::var_os("KINORA_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        dirs::data_dir().unwrap_or_else(std::env::temp_dir).join(if cfg!(debug_assertions) { "Kinora Dev" } else { "Kinora" })
     });
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -249,7 +249,7 @@ impl Account {
         let id_path = data_dir().join("client_id");
         let client_id = std::fs::read_to_string(&id_path).ok().map(|s| s.trim().to_string()).filter(|s| s.len() >= 16);
         let client_id = client_id.unwrap_or_else(|| {
-            let id = format!("nuvio-lite-{}", random_token(32));
+            let id = format!("kinora-{}", random_token(32));
             let _ = std::fs::write(&id_path, &id);
             id
         });
@@ -384,7 +384,7 @@ impl Account {
             "register_current_device",
             json!({
                 "p_installation_id": self.client_id,
-                "p_client_name": "Nuvio Lite",
+                "p_client_name": "Kinora",
                 "p_client_version": env!("CARGO_PKG_VERSION"),
                 "p_platform": "macOS",
                 "p_device_name": hostname(),

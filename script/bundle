@@ -1,0 +1,96 @@
+#!/bin/bash
+# Builds target/Kinora.app: the release binary with libmpv and every library it needs inside, so the app runs on a Mac
+# without Homebrew. Each library's path is rewritten to the app's Frameworks folder and everything is signed ad hoc
+# (no Apple Developer ID yet; see the README's Install section).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+prefix="${MPV_PREFIX:-/opt/homebrew}"
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+
+cargo build --release
+
+app=target/Kinora.app
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
+cp target/release/kinora "$app/Contents/MacOS/Kinora"
+cp assets/mac/Kinora.icns "$app/Contents/Resources/"
+
+# Every library outside the system that libmpv reaches, found by following otool -L.
+resolve() {
+  case "$1" in
+    @rpath/*|@loader_path/*|@executable_path/*)
+      local base; base=$(basename "$1")
+      if [ -e "$prefix/lib/$base" ]; then realpath "$prefix/lib/$base"; else find "$prefix/opt"/*/lib -name "$base" -print -quit | xargs realpath; fi ;;
+    *) realpath "$1" ;;
+  esac
+}
+deps_of() { otool -L "$1" | tail -n +2 | awk '{print $1}' | grep -E "^$prefix|^@rpath|^@loader_path|^@executable_path" || true; }
+
+frameworks="$app/Contents/Frameworks"
+# Each library once, under the name it is linked by (libmpv.2.dylib, libavcodec.63.dylib), copied from the file
+# that name leads to.
+queue=("libmpv.2.dylib=$prefix/lib/libmpv.2.dylib")
+while [ ${#queue[@]} -gt 0 ]; do
+  item="${queue[0]}"; queue=("${queue[@]:1}")
+  name="${item%%=*}"; path="${item#*=}"
+  [ -e "$frameworks/$name" ] && continue
+  cp "$(resolve "$path")" "$frameworks/$name"
+  for dep in $(deps_of "$frameworks/$name"); do
+    base=$(basename "$dep")
+    [ -e "$frameworks/$base" ] || queue+=("$base=$dep")
+  done
+done
+chmod u+w "$frameworks"/*.dylib
+
+relink() {
+  local file="$1"
+  for dep in $(deps_of "$file"); do
+    install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$file" 2>/dev/null
+  done
+}
+for lib in "$frameworks"/*.dylib; do
+  install_name_tool -id "@rpath/$(basename "$lib")" "$lib" 2>/dev/null
+  relink "$lib"
+  install_name_tool -add_rpath "@loader_path" "$lib" 2>/dev/null || true
+done
+binary="$app/Contents/MacOS/Kinora"
+relink "$binary"
+install_name_tool -add_rpath "@executable_path/../Frameworks" "$binary" 2>/dev/null || true
+
+# The binary links libmpv by its Homebrew name; make sure that name is the one in Frameworks.
+mpv_name=$(otool -L "$binary" | awk '/libmpv/ {print $1}')
+case "$mpv_name" in @rpath/*) ;; *) install_name_tool -change "$mpv_name" "@rpath/libmpv.2.dylib" "$binary" ;; esac
+
+minos=$(otool -l "$frameworks/libmpv.2.dylib" | awk '/minos/ {print $2; exit}')
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Kinora</string>
+  <key>CFBundleDisplayName</key><string>Kinora</string>
+  <key>CFBundleIdentifier</key><string>com.avidrambo.kinora</string>
+  <key>CFBundleExecutable</key><string>Kinora</string>
+  <key>CFBundleIconFile</key><string>Kinora</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>${minos:-15.0}</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.entertainment</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+</dict>
+</plist>
+PLIST
+
+# Nothing may still point outside the app.
+if otool -L "$binary" "$frameworks"/*.dylib | grep -q "$prefix"; then
+  echo "Still linked to $prefix:" >&2
+  otool -L "$binary" "$frameworks"/*.dylib | grep "$prefix" >&2
+  exit 1
+fi
+
+codesign --force --sign - --timestamp=none "$frameworks"/*.dylib >/dev/null
+codesign --force --sign - --timestamp=none "$app" >/dev/null
+codesign --verify --strict "$app"
+echo "Built $app ($(du -sh "$app" | cut -f1), macOS ${minos:-15.0}+, $(ls "$frameworks" | wc -l | tr -d ' ') libraries)"

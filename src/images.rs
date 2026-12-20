@@ -189,7 +189,7 @@ fn load(key: &Key) -> anyhow::Result<RenderImage> {
 fn cache_dir() -> Option<PathBuf> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = dirs::cache_dir()?.join("NuvioLite").join("images");
+        let dir = dirs::cache_dir()?.join("Kinora").join("images");
         std::fs::create_dir_all(&dir).ok()?;
         Some(dir)
     })

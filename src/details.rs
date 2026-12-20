@@ -54,6 +54,7 @@ pub struct Details {
     /// How many streams the list shows before "Show more".
     limit: usize,
     generation: u64,
+    trailer_note: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,6 +116,7 @@ impl Details {
                 quality: None,
                 limit: PAGE,
                 generation: 0,
+                trailer_note: None,
             };
         this.load(cx);
         this
@@ -325,6 +327,27 @@ impl Details {
     }
 
     fn play_trailer(&mut self, trailer: Trailer, cx: &mut Context<Self>) {
+        if crate::ytdlp::ready().is_none() {
+            // The first trailer fetches yt-dlp, then plays.
+            self.trailer_note = Some("Getting the trailer player ready…".into());
+            cx.notify();
+            let task = cx.background_spawn(async move { crate::ytdlp::ensure() });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(_) => {
+                        this.trailer_note = None;
+                        this.play_trailer(trailer, cx);
+                    }
+                    Err(error) => {
+                        this.trailer_note = Some(format!("Trailers need yt-dlp, which did not download: {error:#}"));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let title = if trailer.title.is_empty() { format!("{} · Trailer", self.title()) } else { format!("{} · {}", self.title(), trailer.title) };
         cx.emit(DetailsEvent::Play(PlayRequest {
             id: self.preview.id.clone(),
@@ -625,6 +648,7 @@ impl Render for Details {
                         }
                         d.child(div().max_w(px(900.)).text_size(px(14.)).text_color(TEXT3).child(credit.join("   ")))
                     })
+                    .when_some(self.trailer_note.clone(), |d, note| d.child(div().text_size(px(14.)).text_color(TEXT2).child(note)))
                     .children(trailer_row)
                     .child(div().pt(px(18.)).text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).child("Streams"))
                     .child(filters)

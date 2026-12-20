@@ -1,4 +1,4 @@
-//! Nuvio Lite: a small, fast Nuvio for the Mac, drawn with GPUI. The same account and addons as Nuvio (its
+//! Kinora: a small, fast Nuvio for the Mac, drawn with GPUI. The same account and addons as Nuvio (its
 //! sync, its Stremio addons), for watching movies: search and discover, a movie's streams, and a player.
 
 // The protocol structs keep every field the addons send, used or not yet.
@@ -18,6 +18,7 @@ mod signin;
 mod store;
 mod theme;
 mod ui;
+mod ytdlp;
 
 use gpui::{App, Bounds, KeyBinding, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};
 use gpui_platform::application;
@@ -29,7 +30,7 @@ struct Stderr;
 
 impl log::Log for Stderr {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Warn || metadata.target().starts_with("nuvio_lite")
+        metadata.level() <= log::Level::Warn || metadata.target().starts_with("kinora")
     }
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) && record.level() <= log::Level::Info {
@@ -56,7 +57,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Nuvio Lite".into()),
+                    title: Some("Kinora".into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(18.), px(18.))),
                 }),

@@ -1,6 +1,6 @@
-# Nuvio Lite
+# Kinora
 
-A small, fast Nuvio client for the Mac. Native Rust, drawn on the GPU with [GPUI](https://github.com/zed-industries/gpui)
+A small, fast, unofficial client for [Nuvio](https://nuvio.tv) on the Mac. Native Rust, drawn on the GPU with [GPUI](https://github.com/zed-industries/gpui)
 (the UI framework behind the Zed editor), with an mpv player built in.
 
 It signs in to your **Nuvio account** and uses your **Stremio addons**, so your library, Continue Watching and
@@ -81,17 +81,32 @@ Speed is the feature. Every decision here is checked against it:
 | Z X | Subtitles 0.1 s earlier / later |
 | Esc | Close a menu, leave fullscreen, leave the player |
 
-## Build and run
+## Install
 
-Needs macOS, Rust 1.100 (pinned in `rust-toolchain.toml`), and Homebrew's mpv and yt-dlp:
+Download the latest **Kinora-…-macos-arm64.zip** from [Releases](https://github.com/AvidRambo/kinora/releases/latest),
+open it, and drag **Kinora** to Applications. Everything it needs is inside the app: nothing else to install.
+
+- Apple silicon, and the macOS version given in the release (the bundled mpv sets the minimum).
+- **The first time:** Kinora isn't signed with an Apple Developer ID yet, so macOS says it can't verify it. Click
+  **Done**, open **System Settings → Privacy & Security**, and click **Open Anyway** next to Kinora. Or, in Terminal:
+  `xattr -dr com.apple.quarantine /Applications/Kinora.app`
+- Sign in with the code it shows (approve it at nuvio.tv/link from a device that's already signed in), or with your
+  Nuvio email and password.
+
+Trailers need yt-dlp: the first trailer you play downloads the official build from yt-dlp's releases, checks it
+against the checksum published alongside it, and keeps it up to date.
+
+## Build from source
+
+For developers. Needs Rust 1.100 (pinned in `rust-toolchain.toml`) and Homebrew's mpv:
 
 ```sh
-brew install mpv yt-dlp
+brew install mpv
 script/backend-from-nuvio     # writes backend.env from an installed Nuvio.app (see Backend)
-cargo run --release
+cargo run                     # a development build, with its own data folder
+script/bundle                 # target/Kinora.app, self-contained
+script/release                # publishes Cargo.toml's version as a GitHub release
 ```
-
-Sign in with a code at nuvio.tv/link from a device that's already signed in, or with your email and password.
 
 ## Backend
 
@@ -134,16 +149,17 @@ Both apps were release builds on the same Mac (Apple M2, macOS 27.2) on 2026-12-
 and sitting idle on their main screen after browsing. Memory is the process's physical footprint (`footprint`),
 which is what Activity Monitor's Memory column shows.
 
-| | Nuvio Desktop 1.1.44 | Nuvio Lite 0.1 |
+| | Nuvio Desktop 1.1.44 | Kinora 0.1 |
 | --- | --- | --- |
-| Installed size | 309 MB | 13 MB binary, plus Homebrew's libmpv |
+| App size | 309 MB | 76 MB (13 MB app, 63 MB of mpv and its libraries) |
 | Memory, idle | **1,102 MB** | **175 MB** |
 | CPU, idle (10 s of samples) | 0.1%, with spikes to 23% | 0.0% |
 | Launch to window | not measured | 0.7 s |
 
-Not yet measured: memory and CPU while playing the same stream in both, and Nuvio's launch time. Nuvio Lite also
+Not yet measured: memory and CPU while playing the same stream in both, and Nuvio's launch time. Kinora also
 peaks at about 520 MB for a moment at launch, while posters and backdrops are decoded in parallel; making that
-peak smaller is on the list, along with a self-contained `.app` that carries its own mpv.
+peak smaller is on the list, along with a slimmer mpv built for playback only (most of the 63 MB is encoders mpv
+never uses here).
 
 ## Credits
 

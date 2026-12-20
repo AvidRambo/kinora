@@ -82,7 +82,7 @@ static void on_mpv_update(void *ctx) {
             self.renderContext = render;
             mpv_render_context_set_update_callback(render, on_mpv_update, (__bridge void *)self);
         } else {
-            NSLog(@"Nuvio Lite: mpv_render_context_create failed");
+            NSLog(@"Kinora: mpv_render_context_create failed");
         }
     }
     return context;

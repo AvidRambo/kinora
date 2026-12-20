@@ -1,0 +1,33 @@
+#!/bin/bash
+# Publishes a release on GitHub: builds Kinora.app (script/bundle), zips it, and uploads the zip with its checksum.
+# The version is Cargo.toml's; the commit must be pushed first.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+tag="v$version"
+[ -z "$(git status --porcelain)" ] || { echo "Commit first: the release is built from what is committed." >&2; exit 1; }
+git fetch -q origin
+[ "$(git rev-parse HEAD)" = "$(git rev-parse @{u})" ] || { echo "Push first." >&2; exit 1; }
+[ -f backend.env ] || { echo "No backend.env: run script/backend-from-nuvio." >&2; exit 1; }
+
+script/bundle
+zip="target/Kinora-$version-macos-arm64.zip"
+rm -f "$zip" "$zip.sha256"
+ditto -c -k --sequesterRsrc --keepParent target/Kinora.app "$zip"
+(cd target && shasum -a 256 "$(basename "$zip")" > "$(basename "$zip").sha256")
+minos=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" target/Kinora.app/Contents/Info.plist)
+
+gh release create "$tag" "$zip" "$zip.sha256" --target "$(git rev-parse HEAD)" --title "Kinora $version" --notes "$(cat <<NOTES
+Kinora $version for Macs with Apple silicon, macOS $minos or later. Everything it needs is inside the app.
+
+**Install**
+1. Download **$(basename "$zip")**, open it, and drag **Kinora** to Applications.
+2. The first time, macOS says it can't verify the app (it isn't signed with an Apple Developer ID yet). Click **Done**, open **System Settings → Privacy & Security**, and click **Open Anyway** next to Kinora. Or in Terminal: \`xattr -dr com.apple.quarantine /Applications/Kinora.app\`
+3. Sign in to your Nuvio account with the code shown (approve it at nuvio.tv/link), or with email and password.
+
+Trailers fetch yt-dlp the first time one plays, checked against its published checksum.
+
+Unofficial: not made by or affiliated with the Nuvio team.
+NOTES
+)"
+echo "Released $tag"

@@ -1,11 +1,11 @@
 [package]
-name = "nuvio-lite"
+name = "kinora"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 [[bin]]
-name = "nuvio-lite"
+name = "kinora"
 path = "src/main.rs"
 
 [dependencies]
