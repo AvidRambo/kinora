@@ -3,16 +3,19 @@
 //! keeps it in the app's folder. YouTube changes often and yt-dlp follows; a copy older than two weeks is fetched again.
 //! A yt-dlp from Homebrew is used when there is one.
 
-use std::{path::PathBuf, process::Command, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context as _, Result, bail};
 
+#[cfg(windows)]
+const BINARY: &str = "yt-dlp.exe";
+#[cfg(not(windows))]
 const BINARY: &str = "yt-dlp_macos";
 const RELEASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
 const STALE: Duration = Duration::from_secs(14 * 24 * 3600);
 
 fn kept() -> PathBuf {
-    crate::account::data_dir().join("yt-dlp")
+    crate::account::data_dir().join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" })
 }
 
 /// A yt-dlp that can run now, if there is one, without fetching anything.
@@ -38,8 +41,10 @@ pub fn ensure() -> Result<PathBuf> {
         .context("yt-dlp's checksums do not list the macOS build")?;
     let temp = kept().with_extension("download");
     std::fs::write(&temp, &bytes)?;
-    let output = Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(&temp).output()?;
-    let actual = String::from_utf8_lossy(&output.stdout).split_whitespace().next().unwrap_or("").to_lowercase();
+    let actual: String = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
+    };
     if actual != expected {
         let _ = std::fs::remove_file(&temp);
         bail!("the downloaded yt-dlp does not match its published checksum");

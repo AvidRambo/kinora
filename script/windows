@@ -1,0 +1,55 @@
+#!/bin/bash
+# Builds Kinora for Windows on a Windows build machine, over SSH. Which machine, and how to reach it, comes from
+# windows.env (not in git; windows.env.example shows what it holds).
+#
+#   script/windows push       copy the working tree here (with backend.env) to C:\build\kinora
+#   script/windows mpv        fetch libmpv for Windows (shinchiro's mpv-dev build) to C:\build\mpv, and make mpv.lib
+#   script/windows build      cargo build --release there
+#   script/windows package    target/Kinora-<version>-windows-x64.zip here: Kinora.exe and libmpv-2.dll
+#   script/windows all        all of the above
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[ -f windows.env ] || { echo "No windows.env: see windows.env.example." >&2; exit 1; }
+# shellcheck disable=SC1091
+. ./windows.env
+KEY="$WINDOWS_SSH_KEY"
+KNOWN="$HOME/.ssh/known_hosts_kinora_windows"
+MPV_URL="${MPV_URL:-https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z}"
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+
+IP="${WINDOWS_HOST:-}"
+[ -n "$IP" ] || IP=$(bash -c "$WINDOWS_HOST_COMMAND" 2>/dev/null || true)
+[ -n "$IP" ] && [ "$IP" != "None" ] || { echo "The Windows build machine is not reachable. ${WINDOWS_START_HINT:-}" >&2; exit 1; }
+USER_AT="${WINDOWS_USER:-Administrator}@$IP"
+on() { ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN" -o BatchMode=yes "$USER_AT" "$@"; }
+up() { scp -q -i "$KEY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN" -o BatchMode=yes "$1" "$USER_AT:$2"; }
+down() { scp -q -i "$KEY" -o UserKnownHostsFile="$KNOWN" -o BatchMode=yes "$USER_AT:$1" "$2"; }
+
+push() {
+  tarball=$(mktemp -t kinora).tar
+  { git ls-files; git ls-files --others --exclude-standard; echo backend.env; } | sort -u | grep -v '^target/' | grep -v '^windows.env$' | tar -cf "$tarball" -T -
+  up "$tarball" C:/build/kinora.tar
+  on 'New-Item -ItemType Directory -Force C:\build\kinora | Out-Null; tar -xf C:\build\kinora.tar -C C:\build\kinora; Remove-Item C:\build\kinora.tar; "pushed"'
+  rm -f "$tarball"
+}
+
+run() { on "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\build\\kinora\\script\\win\\$1 $2"; }
+
+mpv() { run mpv.ps1 "-Url $MPV_URL"; }
+
+build() { run build.ps1 ""; }
+
+package() {
+  run package.ps1 "-Version $version"
+  down "C:/build/kinora/dist/Kinora-$version-windows-x64.zip" "target/Kinora-$version-windows-x64.zip"
+  ls -la "target/Kinora-$version-windows-x64.zip"
+}
+
+case "${1:-all}" in
+  push) push ;;
+  mpv) mpv ;;
+  build) build ;;
+  package) package ;;
+  all) push; mpv; build; package ;;
+  *) sed -n 2,9p "$0"; exit 1 ;;
+esac

@@ -653,7 +653,8 @@ impl Shell {
             .flex()
             .items_center()
             .justify_between()
-            .pl(px(92.))
+            // Room for the window's buttons on the Mac; Windows keeps its own title bar above.
+            .pl(px(if cfg!(target_os = "macos") { 92. } else { 18. }))
             .pr(px(18.))
             .bg(BG)
             .border_b_1()

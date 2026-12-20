@@ -674,6 +674,9 @@ fn as_i64(v: &Value) -> i64 {
 }
 
 fn hostname() -> String {
+    if cfg!(windows) {
+        return std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
+    }
     std::process::Command::new("scutil")
         .args(["--get", "ComputerName"])
         .output()

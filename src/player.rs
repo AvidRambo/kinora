@@ -83,7 +83,8 @@ pub struct Player {
     store: Entity<Store>,
     request: PlayRequest,
     mpv: Mpv,
-    video: NativeView,
+    /// The video, inside Kinora's window: macOS. Elsewhere mpv has its own window for now.
+    video: Option<NativeView>,
     focus: FocusHandle,
     position: f64,
     duration: f64,
@@ -141,13 +142,17 @@ pub fn start(request: &PlayRequest, prefs: &PlayerPrefs) -> anyhow::Result<Mpv> 
     let margin = format!("{}", 22 + prefs.subtitle_bottom);
     let alang = prefs.audio_languages.iter().flat_map(|l| language_codes(l)).collect::<Vec<_>>().join(",");
     let mut options: Vec<(&str, &str)> = vec![
-        ("vo", "libmpv"),
+        // On the Mac mpv draws into Kinora's window (native/video_view.m); on Windows, for now, into one of its own
+        // with its own controls, which Kinora's still drive.
+        ("vo", if cfg!(target_os = "macos") { "libmpv" } else { "gpu-next" }),
+        ("force-window", if cfg!(target_os = "macos") { "no" } else { "immediate" }),
+        ("title", &request.title),
         ("hwdec", "auto-safe"),
         ("keep-open", "yes"),
         ("idle", "yes"),
-        ("osc", "no"),
-        ("input-default-bindings", "no"),
-        ("input-vo-keyboard", "no"),
+        ("osc", if cfg!(target_os = "macos") { "no" } else { "yes" }),
+        ("input-default-bindings", if cfg!(target_os = "macos") { "no" } else { "yes" }),
+        ("input-vo-keyboard", if cfg!(target_os = "macos") { "no" } else { "yes" }),
         ("ytdl", if request.trailer { "yes" } else { "no" }),
         ("ytdl-format", "bestvideo[height<=?1080][vcodec!*=av01]+bestaudio/best[height<=?1080]/best"),
         ("script-opts", &ytdl_path),
@@ -208,12 +213,18 @@ impl Player {
         mpv.on_wakeup(Box::new(move || {
             let _ = wake.unbounded_send(());
         }));
-        let view = mpv.create_view();
-        // SAFETY: a live NSView, retained for us by create_view and in no other hierarchy.
-        let video = unsafe { NativeView::new(view.cast(), window, cx) }.expect("macOS windows show native views");
-        video.set_background(gpui::black(), cx);
-        video.reserve_action::<TogglePause>();
-        video.reserve_action::<Close>();
+        #[cfg(target_os = "macos")]
+        let video = {
+            let view = mpv.create_view();
+            // SAFETY: a live NSView, retained for us by create_view and in no other hierarchy.
+            let video = unsafe { NativeView::new(view.cast(), window, cx) }.expect("macOS windows show native views");
+            video.set_background(gpui::black(), cx);
+            video.reserve_action::<TogglePause>();
+            video.reserve_action::<Close>();
+            Some(video)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let video: Option<NativeView> = None;
 
         if request.start_ms > 5_000 {
             mpv.set("start", &format!("{}", request.start_ms / 1000));
@@ -961,7 +972,20 @@ impl Render for Player {
             .on_action(cx.listener(Self::faster))
             .on_action(cx.listener(Self::subtitles_earlier))
             .on_action(cx.listener(Self::subtitles_later))
-            .child(self.video.clone())
+            .children(self.video.clone())
+            .when(self.video.is_none(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(15.))
+                        .text_color(TEXT2)
+                        .child("Playing in mpv's window. These controls still work."),
+                )
+            })
             .child(surface)
             .children(title_bar)
             .children(middle)

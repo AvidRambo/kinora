@@ -7,7 +7,6 @@
 use std::{
     fs::File,
     io::Read as _,
-    os::unix::fs::FileExt as _,
     path::PathBuf,
     time::Duration,
 };
@@ -79,7 +78,7 @@ impl Ratings {
         let mut record = [0u8; RECORD];
         while low < high {
             let middle = (low + high) / 2;
-            self.file.read_exact_at(&mut record, middle * RECORD as u64).ok()?;
+            read_at(&self.file, &mut record, middle * RECORD as u64)?;
             let found = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
             match found.cmp(&wanted) {
                 std::cmp::Ordering::Equal => {
@@ -91,6 +90,26 @@ impl Ratings {
         }
         None
     }
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> Option<()> {
+    use std::os::unix::fs::FileExt as _;
+    file.read_exact_at(buffer, offset).ok()
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> Option<()> {
+    use std::os::windows::fs::FileExt as _;
+    let mut done = 0;
+    while done < buffer.len() {
+        let n = file.seek_read(&mut buffer[done..], offset + done as u64).ok()?;
+        if n == 0 {
+            return None;
+        }
+        done += n;
+    }
+    Some(())
 }
 
 /// Whether the kept file is missing or a day old.

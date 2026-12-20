@@ -3,6 +3,8 @@
 
 // The protocol structs keep every field the addons send, used or not yet.
 #![allow(dead_code)]
+// On Windows Kinora is a window with no console behind it.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod account;
 mod addon;
@@ -48,12 +50,16 @@ fn main() {
     let _ = log::set_logger(&Stderr).map(|_| log::set_max_level(log::LevelFilter::Info));
     application().with_assets(ui::Assets).with_quit_mode(QuitMode::LastWindowClosed).run(|cx: &mut App| {
         images::init(cx);
+        // Started bare (cargo run), the process has no bundle to take its icon from.
+        if cfg!(debug_assertions) {
+            mpv::set_app_icon(include_bytes!("../assets/mac/kinora-icon-256.png"));
+        }
         cx.bind_keys(input::bindings());
         cx.bind_keys(player::bindings());
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-f", FocusSearch, None),
-            KeyBinding::new("cmd-[", GoBack, None),
-            KeyBinding::new("cmd-]", GoForward, None),
-            KeyBinding::new("cmd-k", ToggleMenu, None),
+        cx.bind_keys([ui::key("cmd-q", Quit, None), ui::key("cmd-f", FocusSearch, None),
+            ui::key("cmd-[", GoBack, None),
+            ui::key("cmd-]", GoForward, None),
+            ui::key("cmd-k", ToggleMenu, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
@@ -63,7 +69,8 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Kinora".into()),
-                    appears_transparent: true,
+                    // On Windows the system's own title bar stays: without it its three buttons would have to be drawn.
+                    appears_transparent: cfg!(target_os = "macos"),
                     traffic_light_position: Some(point(px(18.), px(18.))),
                 }),
                 window_min_size: Some(size(px(760.), px(520.))),

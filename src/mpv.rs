@@ -46,14 +46,31 @@ unsafe extern "C" {
     fn mpv_set_wakeup_callback(ctx: *mut c_void, cb: Option<extern "C" fn(*mut c_void)>, d: *mut c_void);
     fn mpv_error_string(error: c_int) -> *const c_char;
 
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
     fn nl_video_view_create(mpv: *mut c_void) -> *mut c_void;
     fn nl_video_view_shutdown(view: *mut c_void);
     fn nl_hide_cursor_until_mouse_moves();
+    fn nl_set_app_icon(bytes: *const c_void, length: std::ffi::c_ulong);
+}
+
+/// The cat in the Dock for a copy run without its app bundle.
+pub fn set_app_icon(_png: &[u8]) {
+    #[cfg(target_os = "macos")]
+    // SAFETY: the bytes outlive the call; AppKit copies them into its image.
+    unsafe {
+        nl_set_app_icon(_png.as_ptr().cast(), _png.len() as std::ffi::c_ulong)
+    }
 }
 
 pub fn hide_cursor_until_mouse_moves() {
+    #[cfg(target_os = "macos")]
     // SAFETY: an AppKit class method with no arguments, called on the main thread.
-    unsafe { nl_hide_cursor_until_mouse_moves() }
+    unsafe {
+        nl_hide_cursor_until_mouse_moves()
+    }
 }
 
 pub enum Event {
@@ -92,7 +109,9 @@ impl Mpv {
         Ok(mpv)
     }
 
-    /// The video view for this player, retained for the caller (GPUI takes it as a native view).
+    /// The video view for this player, retained for the caller (GPUI takes it as a native view). macOS only: on
+    /// Windows mpv draws in a window of its own for now.
+    #[cfg(target_os = "macos")]
     pub fn create_view(&mut self) -> NonNull<c_void> {
         // SAFETY: the handle is live; the view keeps it until shutdown, which drop does first.
         let view = NonNull::new(unsafe { nl_video_view_create(self.handle.as_ptr()) }).expect("video view");
@@ -201,6 +220,7 @@ impl Drop for Mpv {
     fn drop(&mut self) {
         // SAFETY: the render context goes first, with its GL context current, then the player.
         unsafe {
+            #[cfg(target_os = "macos")]
             if let Some(view) = self.view.take() {
                 nl_video_view_shutdown(view.as_ptr());
             }

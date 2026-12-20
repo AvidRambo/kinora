@@ -34,6 +34,6 @@ pub const SCRIM: Rgba = ca(0x000000, 0.55);
 pub const CARET: Hsla = Hsla { h: 0., s: 0., l: 1., a: 1. };
 pub const SELECTION: Rgba = ca(0x0a84ff, 0.35);
 
-pub const FONT: &str = ".SystemUIFont";
+pub const FONT: &str = if cfg!(target_os = "windows") { "Segoe UI" } else { ".SystemUIFont" };
 /// Nothing beside the content since the top bar replaced the sidebar.
 pub const SIDEBAR_WIDTH: f32 = 0.;

@@ -269,6 +269,12 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, on: bool, label
         .tooltip(tooltip(label))
 }
 
+/// A key binding written with "cmd": Command on the Mac, Control elsewhere.
+pub fn key<A: gpui::Action>(keystrokes: &str, action: A, context: Option<&str>) -> gpui::KeyBinding {
+    let keys = if cfg!(target_os = "macos") { keystrokes.to_string() } else { keystrokes.replace("cmd-", "ctrl-") };
+    gpui::KeyBinding::new(Box::leak(keys.into_boxed_str()), action, context)
+}
+
 pub fn stop(_: &gpui::MouseDownEvent, _: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }

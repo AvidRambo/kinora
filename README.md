@@ -111,6 +111,13 @@ to install.
 - Sign in with the code it shows (approve it at nuvio.tv/link from a device that's already signed in), or with your
   Nuvio email and password.
 
+### Windows
+
+Download **Kinora-…-windows-x64.zip** from the same release, right-click it, **Extract All**, and open **Kinora.exe** in
+the folder (64-bit Windows 10 or later). Windows SmartScreen may say it protected your PC, since Kinora isn't signed
+yet: click **More info**, then **Run anyway**. For now a movie plays in mpv's own window, with mpv's controls; Kinora's
+controls still drive it ([#5](https://github.com/AvidRambo/kinora/issues/5)).
+
 Trailers need yt-dlp: the first trailer you play downloads the official build from yt-dlp's releases, checks it
 against the checksum published alongside it, and keeps it up to date.
 
@@ -125,6 +132,7 @@ cargo run                     # a development build, with its own data folder
 script/bundle                 # target/Kinora.app, self-contained
 script/dmg target/Kinora.app target/Kinora.dmg   # the drag-to-Applications disk image
 script/release                # publishes Cargo.toml's version as a GitHub release (a .dmg)
+WINDOWS=1 script/release      # the same, with the Windows zip (script/windows builds it on a Windows machine)
 ```
 
 ## Backend

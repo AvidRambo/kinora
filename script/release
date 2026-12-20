@@ -15,6 +15,17 @@ minos=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" target/Kinora
 dmg="target/Kinora-$version.dmg"
 script/dmg target/Kinora.app "$dmg"
 (cd target && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
+assets=("$dmg" "$dmg.sha256")
+
+# WINDOWS=1: Windows too, built on the Windows build machine (script/windows).
+windows_notes=""
+if [ "${WINDOWS:-0}" = "1" ]; then
+  script/windows all
+  zip="target/Kinora-$version-windows-x64.zip"
+  (cd target && shasum -a 256 "$(basename "$zip")" > "$(basename "$zip").sha256")
+  assets+=("$zip" "$zip.sha256")
+  windows_notes="yes"
+fi
 
 # The notes go through a file: written inline, a bracket in them would end the shell's own.
 notes=$(mktemp)
@@ -31,7 +42,16 @@ Trailers download yt-dlp the first time one plays, checked against its published
 
 Unofficial: not made by or affiliated with the Nuvio team.
 NOTES
+if [ -n "$windows_notes" ]; then
+  cat >> "$notes" <<'NOTES'
+
+**Windows** (64-bit, Windows 10 or later)
+1. Download **Kinora-__VERSION__-windows-x64.zip**, right-click it, **Extract All**, and open **Kinora.exe** in the folder.
+2. Windows SmartScreen may say it protected your PC (Kinora isn't signed yet): click **More info**, then **Run anyway**.
+3. Sign in as on the Mac. Movies play in mpv's own window for now; Kinora's controls still drive it.
+NOTES
+fi
 sed -i '' -e "s/__VERSION__/$version/g" -e "s/__MINOS__/$minos/g" "$notes"
 
-gh release create "$tag" "$dmg" "$dmg.sha256" --target "$(git rev-parse HEAD)" --title "Kinora $version" --notes-file "$notes"
+gh release create "$tag" "${assets[@]}" --target "$(git rev-parse HEAD)" --title "Kinora $version" --notes-file "$notes"
 echo "Released $tag"
