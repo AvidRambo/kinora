@@ -1,5 +1,6 @@
 //! A one-line text field: GPUI's own `input` example (crates/gpui/examples/input.rs, Apache-2.0), with what
-//! the search box needs on top: it says when it changed, Enter submits, Escape clears.
+//! the search box needs on top: it says when it changed, Enter submits, Escape clears. It keeps the system's editing
+//! keys (Command-Delete, Option-Delete, Option-arrows…) and scrolls sideways to keep the caret in view.
 
 use std::ops::Range;
 
@@ -7,7 +8,7 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
+    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size, ContentMask,
 };
 use unicode_segmentation::*;
 
@@ -24,6 +25,16 @@ actions!(
         SelectAll,
         Home,
         End,
+        SelectToStart,
+        SelectToEnd,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        DeleteToStart,
+        DeleteToEnd,
+        DeleteWordLeft,
+        DeleteWordRight,
         ShowCharacterPalette,
         Paste,
         Cut,
@@ -44,6 +55,8 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    /// How far the text is scrolled left, when it is wider than the field.
+    scroll_x: Pixels,
 }
 
 impl TextInput {
@@ -82,6 +95,77 @@ impl TextInput {
 
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.content.len(), window, cx);
+    }
+
+    fn select_to_start(&mut self, _: &SelectToStart, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, window, cx);
+    }
+
+    fn select_to_end(&mut self, _: &SelectToEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), window, cx);
+    }
+
+    fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        let from = if self.selected_range.is_empty() { self.cursor_offset() } else { self.selected_range.start };
+        self.move_to(self.previous_word(from), window, cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
+        let from = if self.selected_range.is_empty() { self.cursor_offset() } else { self.selected_range.end };
+        self.move_to(self.next_word(from), window, cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.previous_word(self.cursor_offset()), window, cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.next_word(self.cursor_offset()), window, cx);
+    }
+
+    fn delete_to_start(&mut self, _: &DeleteToStart, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(0, window, cx);
+    }
+
+    fn delete_to_end(&mut self, _: &DeleteToEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(self.content.len(), window, cx);
+    }
+
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(self.previous_word(self.cursor_offset()), window, cx);
+    }
+
+    fn delete_word_right(&mut self, _: &DeleteWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(self.next_word(self.cursor_offset()), window, cx);
+    }
+
+    /// Deletes the selection, or from the caret to `target` when nothing is selected.
+    fn delete_to(&mut self, target: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            if target == self.cursor_offset() {
+                window.play_system_bell();
+                return;
+            }
+            self.select_to(target, window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    /// Where the word before `offset` starts. A password is one word, as in the system's own fields: its words would
+    /// say where its spaces are.
+    fn previous_word(&self, offset: usize) -> usize {
+        if self.masked {
+            return 0;
+        }
+        self.content.unicode_word_indices().map(|(i, _)| i).take_while(|i| *i < offset).last().unwrap_or(0)
+    }
+
+    /// Where the word after `offset` ends.
+    fn next_word(&self, offset: usize) -> usize {
+        if self.masked {
+            return self.content.len();
+        }
+        self.content.unicode_word_indices().map(|(i, w)| i + w.len()).find(|end| *end > offset).unwrap_or(self.content.len())
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -200,7 +284,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        let index = line.closest_index_for_x(position.x - bounds.left());
+        let index = line.closest_index_for_x(position.x - bounds.left() + self.scroll_x);
         if self.masked {
             let chars = index / MASK.len_utf8();
             return self.content.char_indices().nth(chars).map(|(i, _)| i).unwrap_or(self.content.len());
@@ -288,6 +372,7 @@ impl TextInput {
         self.last_layout = None;
         self.last_bounds = None;
         self.is_selecting = false;
+        self.scroll_x = px(0.);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -429,15 +514,10 @@ impl EntityInputHandler for TextInput {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
+        let left = bounds.left() - self.scroll_x;
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(left + last_layout.x_for_index(range.start), bounds.top()),
+            point(left + last_layout.x_for_index(range.end), bounds.bottom()),
         ))
     }
 
@@ -465,7 +545,7 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.scroll_x);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -476,6 +556,7 @@ struct TextElement {
 
 struct PrepaintState {
     line: Option<ShapedLine>,
+    scroll_x: Pixels,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
@@ -571,13 +652,24 @@ impl Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
 
+        // Scrolled just enough to keep the caret in view, and never past the text's end.
         let cursor_pos = line.x_for_index(cursor);
+        let room = bounds.size.width - px(2.);
+        let mut scroll_x = if input.content.is_empty() { px(0.) } else { input.scroll_x };
+        if cursor_pos - scroll_x > room {
+            scroll_x = cursor_pos - room;
+        }
+        if cursor_pos < scroll_x {
+            scroll_x = cursor_pos;
+        }
+        scroll_x = scroll_x.min((line.width - room).max(px(0.))).max(px(0.));
+        let left = bounds.left() - scroll_x;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(left + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
                     crate::theme::CARET,
@@ -587,14 +679,8 @@ impl Element for TextElement {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
+                        point(left + line.x_for_index(selected_range.start), bounds.top()),
+                        point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
                     crate::theme::SELECTION,
                 )),
@@ -603,6 +689,7 @@ impl Element for TextElement {
         };
         PrepaintState {
             line: Some(line),
+            scroll_x,
             cursor,
             selection,
         }
@@ -624,29 +711,27 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection)
-        }
         let line = prepaint.line.take().unwrap();
-        line.paint(
-            bounds.origin,
-            window.line_height(),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        )
-        .unwrap();
-
-        if focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
-        }
+        let scroll_x = prepaint.scroll_x;
+        // What is scrolled out of the field is not drawn: the caret has a pixel of room past the right edge.
+        let mask = ContentMask { bounds: Bounds::new(bounds.origin, size(bounds.size.width + px(2.), bounds.size.height)) };
+        window.with_content_mask(Some(mask), |window| {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection)
+            }
+            line.paint(point(bounds.left() - scroll_x, bounds.top()), window.line_height(), gpui::TextAlign::Left, None, window, cx)
+                .unwrap();
+            if focus_handle.is_focused(window)
+                && let Some(cursor) = prepaint.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        });
 
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_x = scroll_x;
         });
     }
 }
@@ -663,6 +748,11 @@ impl EventEmitter<InputEvent> for TextInput {}
 
 const CONTEXT: &str = "TextInput";
 const MASK: char = '•';
+const WORD_KEYS: [&str; 6] = if cfg!(target_os = "macos") {
+    ["alt-left", "alt-right", "alt-shift-left", "alt-shift-right", "alt-backspace", "alt-delete"]
+} else {
+    ["ctrl-left", "ctrl-right", "ctrl-shift-left", "ctrl-shift-right", "ctrl-backspace", "ctrl-delete"]
+};
 
 pub fn bindings() -> Vec<KeyBinding> {
     let c = Some(CONTEXT);
@@ -681,6 +771,27 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("end", End, c),
         crate::ui::key("cmd-left", Home, c),
         crate::ui::key("cmd-right", End, c),
+        KeyBinding::new("shift-home", SelectToStart, c),
+        KeyBinding::new("shift-end", SelectToEnd, c),
+        crate::ui::key("cmd-shift-left", SelectToStart, c),
+        crate::ui::key("cmd-shift-right", SelectToEnd, c),
+        // Words: Option on the Mac, Control on Windows; Command-Delete clears to the line's start on the Mac.
+        KeyBinding::new(WORD_KEYS[0], WordLeft, c),
+        KeyBinding::new(WORD_KEYS[1], WordRight, c),
+        KeyBinding::new(WORD_KEYS[2], SelectWordLeft, c),
+        KeyBinding::new(WORD_KEYS[3], SelectWordRight, c),
+        KeyBinding::new(WORD_KEYS[4], DeleteWordLeft, c),
+        KeyBinding::new(WORD_KEYS[5], DeleteWordRight, c),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-backspace", DeleteToStart, c),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-delete", DeleteToEnd, c),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-k", DeleteToEnd, c),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-a", Home, c),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-e", End, c),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, c),
         KeyBinding::new("enter", Submit, c),
         KeyBinding::new("escape", Dismiss, c),
@@ -700,6 +811,7 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            scroll_x: px(0.),
         }
     }
 
@@ -745,6 +857,16 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_to_start))
+            .on_action(cx.listener(Self::select_to_end))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::delete_to_start))
+            .on_action(cx.listener(Self::delete_to_end))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
             .on_action(cx.listener(Self::show_character_palette))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
@@ -755,8 +877,9 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .min_w_0()
             .line_height(px(24.))
-            .child(div().h(px(24.)).w_full().child(TextElement { input: cx.entity() }))
+            .child(div().h(px(24.)).w_full().min_w_0().child(TextElement { input: cx.entity() }))
     }
 }
 
