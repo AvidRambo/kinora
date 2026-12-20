@@ -22,6 +22,8 @@ impl AssetSource for Assets {
             "icons/pause.svg" => Some(include_bytes!("../assets/icons/pause.svg")),
             "icons/back.svg" => Some(include_bytes!("../assets/icons/back.svg")),
             "icons/next.svg" => Some(include_bytes!("../assets/icons/next.svg")),
+            "icons/user.svg" => Some(include_bytes!("../assets/icons/user.svg")),
+            "icons/lock.svg" => Some(include_bytes!("../assets/icons/lock.svg")),
             "icons/down.svg" => Some(include_bytes!("../assets/icons/down.svg")),
             "icons/check.svg" => Some(include_bytes!("../assets/icons/check.svg")),
             "icons/plus.svg" => Some(include_bytes!("../assets/icons/plus.svg")),
