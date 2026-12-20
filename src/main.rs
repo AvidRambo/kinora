@@ -25,6 +25,7 @@ mod signin;
 mod store;
 mod theme;
 mod ui;
+mod video_host;
 mod ytdlp;
 
 use gpui::{App, Bounds, KeyBinding, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};

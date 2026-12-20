@@ -65,6 +65,8 @@ pub struct Shell {
     library: Entity<Library>,
     calendar: Entity<Calendar>,
     sheet: Option<Sheet>,
+    /// The window's background is transparent (Windows, while the video plays under it).
+    see_through: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -93,6 +95,36 @@ impl Shell {
                 }
             }),
         ];
+        // KINORA_PLAY=<url>: straight into the player with that stream, for trying the player on its own.
+        if let Some(url) = std::env::var("KINORA_PLAY").ok().filter(|u| !u.is_empty()) {
+            let request = crate::details::PlayRequest {
+                id: String::new(),
+                kind: "movie".into(),
+                title: "Kinora".into(),
+                stream: crate::addon::Stream { url: Some(url), ..Default::default() },
+                subtitles: Vec::new(),
+                start_ms: 0,
+                art: None,
+                trailer: false,
+                episode: None,
+                next: None,
+                addon: None,
+            };
+            let store = store.clone();
+            window.on_next_frame(move |window, cx| {
+                let host = crate::video_host::VideoHost::new(window);
+                let wid = host.as_ref().map(|h| h.wid());
+                match crate::player::start(&request, &store.read(cx).player.clone(), wid) {
+                    Ok(mpv) => {
+                        let player = cx.new(|cx| Player::new(store.clone(), request, mpv, host, window, cx));
+                        if let Some(shell) = window.root::<Shell>().flatten() {
+                            shell.update(cx, |shell, cx| shell.play_entity(player, cx));
+                        }
+                    }
+                    Err(error) => log::warn!("KINORA_PLAY: {error:#}"),
+                }
+            });
+        }
         Shell {
             store,
             page: Page::Home,
@@ -109,6 +141,7 @@ impl Shell {
             library,
             calendar,
             sheet: None,
+            see_through: false,
             _subscriptions: subscriptions,
         }
     }
@@ -118,11 +151,15 @@ impl Shell {
         let details = cx.new(|cx| Details::new(store, preview, cx));
         cx.subscribe_in(&details, window, |this, _, event, window, cx| match event {
             DetailsEvent::Back => this.go_back(&GoBack, window, cx),
-            DetailsEvent::Play(request) => match crate::player::start(request, &this.store.read(cx).player.clone()) {
+            DetailsEvent::Play(request) => {
+                // Windows: the video's child window first, for mpv to draw in (src/video_host.rs).
+                let host = crate::video_host::VideoHost::new(window);
+                let wid = host.as_ref().map(|h| h.wid());
+                match crate::player::start(request, &this.store.read(cx).player.clone(), wid) {
                 Ok(mpv) => {
                     let store = this.store.clone();
                     let request = request.clone();
-                    let player = cx.new(|cx| Player::new(store, request, mpv, window, cx));
+                    let player = cx.new(|cx| Player::new(store, request, mpv, host, window, cx));
                     this.player_error = None;
                     this.play_entity(player, cx);
                 }
@@ -130,7 +167,8 @@ impl Shell {
                     this.player_error = Some(format!("{error:#}"));
                     cx.notify();
                 }
-            },
+                }
+            }
         })
         .detach();
         self.go_to(self.page, Some(details), cx);
@@ -847,7 +885,14 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = self.store.read(cx).phase;
-        let root = div().size_full().bg(BG).font_family(FONT).text_color(TEXT).on_action(cx.listener(Self::focus_search))
+        // Windows plays the video in a child window under GPUI's content: while it plays, the window paints nothing
+        // where the player paints nothing, so the video shows through.
+        let see_through = cfg!(windows) && self.player.is_some();
+        if see_through != self.see_through {
+            self.see_through = see_through;
+            window.set_background_appearance(if see_through { gpui::WindowBackgroundAppearance::Transparent } else { gpui::WindowBackgroundAppearance::Opaque });
+        }
+        let root = div().size_full().when(!see_through, |d| d.bg(BG)).font_family(FONT).text_color(TEXT).on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
             .on_action(cx.listener(Self::toggle_menu))
@@ -865,8 +910,8 @@ impl Render for Shell {
             window.focus(&self.focus, cx);
         }
 
-        if phase == Phase::SignedOut {
-            self.player = None;
+        // Signed out, the sign-in screen is all there is (a player started with KINORA_PLAY plays on).
+        if phase == Phase::SignedOut && self.player.is_none() {
             self.details = None;
             let store = self.store.clone();
             let signin = self.signin.get_or_insert_with(|| cx.new(|cx| SignIn::new(store, window, cx))).clone();

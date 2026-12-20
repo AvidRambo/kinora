@@ -90,7 +90,7 @@ pub struct Player {
     store: Entity<Store>,
     request: PlayRequest,
     mpv: Mpv,
-    /// The video, inside Kinora's window: macOS. Elsewhere mpv has its own window for now.
+    /// The video, inside Kinora's window: a native view on the Mac.
     video: Option<NativeView>,
     focus: FocusHandle,
     position: f64,
@@ -120,6 +120,8 @@ pub struct Player {
     _next: Option<Task<()>>,
     _events: Task<()>,
     _hide: Option<Task<()>>,
+    /// The video's child window on Windows. After mpv, so mpv lets go of it before it goes.
+    host: Option<crate::video_host::VideoHost>,
 }
 
 impl EventEmitter<PlayerEvent> for Player {}
@@ -131,7 +133,8 @@ impl Focusable for Player {
 }
 
 /// Starts libmpv for a stream, with the stream's own headers.
-pub fn start(request: &PlayRequest, prefs: &PlayerPrefs) -> anyhow::Result<Mpv> {
+/// `wid`: on Windows, the child window the video goes in (src/video_host.rs).
+pub fn start(request: &PlayRequest, prefs: &PlayerPrefs, wid: Option<String>) -> anyhow::Result<Mpv> {
     let mut headers: Vec<String> = Vec::new();
     let mut agent: Option<String> = None;
     if let Some(proxy) = &request.stream.hints.proxy_headers {
@@ -144,6 +147,7 @@ pub fn start(request: &PlayRequest, prefs: &PlayerPrefs) -> anyhow::Result<Mpv> 
         }
     }
     let header_fields = headers.join(",");
+    let own_window = !cfg!(target_os = "macos") && wid.is_none();
     // Trailers come from YouTube through yt-dlp; an app opened from the Finder has no Homebrew in its PATH.
     let ytdl_path = crate::ytdlp::ready().map(|p| format!("ytdl_hook-ytdl_path={}", p.display())).unwrap_or_default();
     // Nuvio's sizes are phone points; mpv's are in a 720-line frame.
@@ -152,17 +156,19 @@ pub fn start(request: &PlayRequest, prefs: &PlayerPrefs) -> anyhow::Result<Mpv> 
     let margin = format!("{}", 22 + prefs.subtitle_bottom);
     let alang = prefs.audio_languages.iter().flat_map(|l| language_codes(l)).collect::<Vec<_>>().join(",");
     let mut options: Vec<(&str, &str)> = vec![
-        // On the Mac mpv draws into Kinora's window (native/video_view.m); on Windows, for now, into one of its own
-        // with its own controls, which Kinora's still drive.
+        // mpv draws inside Kinora's window: through its render API into a native view on the Mac
+        // (native/video_view.m), into a child window on Windows (src/video_host.rs). Kinora draws the controls.
         ("vo", if cfg!(target_os = "macos") { "libmpv" } else { "gpu-next" }),
-        ("force-window", if cfg!(target_os = "macos") { "no" } else { "immediate" }),
+        ("force-window", if cfg!(target_os = "macos") { "no" } else if wid.is_some() { "yes" } else { "immediate" }),
         ("title", &request.title),
         ("hwdec", "auto-safe"),
         ("keep-open", "yes"),
         ("idle", "yes"),
-        ("osc", if cfg!(target_os = "macos") { "no" } else { "yes" }),
-        ("input-default-bindings", if cfg!(target_os = "macos") { "no" } else { "yes" }),
-        ("input-vo-keyboard", if cfg!(target_os = "macos") { "no" } else { "yes" }),
+        // mpv's own controls only when it has a window of its own (no child window to draw in).
+        ("osc", if own_window { "yes" } else { "no" }),
+        ("input-default-bindings", if own_window { "yes" } else { "no" }),
+        ("input-vo-keyboard", if own_window { "yes" } else { "no" }),
+        ("input-cursor", if own_window { "yes" } else { "no" }),
         ("ytdl", if request.trailer { "yes" } else { "no" }),
         ("ytdl-format", "bestvideo[height<=?1080][vcodec!*=av01]+bestaudio/best[height<=?1080]/best"),
         ("script-opts", &ytdl_path),
@@ -185,6 +191,9 @@ pub fn start(request: &PlayRequest, prefs: &PlayerPrefs) -> anyhow::Result<Mpv> 
     ];
     if !header_fields.is_empty() {
         options.push(("http-header-fields", &header_fields));
+    }
+    if let Some(wid) = &wid {
+        options.push(("wid", wid));
     }
     if let Some(agent) = &agent {
         options.push(("user-agent", agent));
@@ -212,7 +221,14 @@ pub fn start(request: &PlayRequest, prefs: &PlayerPrefs) -> anyhow::Result<Mpv> 
 }
 
 impl Player {
-    pub fn new(store: Entity<Store>, request: PlayRequest, mut mpv: Mpv, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<Store>,
+        request: PlayRequest,
+        mut mpv: Mpv,
+        host: Option<crate::video_host::VideoHost>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let prefs = store.read(cx).player.clone();
         let fit = match prefs.resize.to_lowercase().as_str() {
             "fill" | "zoom" | "crop" => Fit::Fill,
@@ -284,6 +300,7 @@ impl Player {
             saved_at: Instant::now(),
             ended: false,
             _next: None,
+            host,
             _events: events,
             _hide: None,
         };
@@ -396,7 +413,7 @@ impl Player {
     /// Where playback is, to the account. Called every 15 seconds while playing, on pause, at the end and on close.
     fn save(&mut self, cx: &mut Context<Self>) {
         self.saved_at = Instant::now();
-        if self.duration <= 0. || self.request.trailer {
+        if self.duration <= 0. || self.request.trailer || self.request.id.is_empty() {
             return;
         }
         let (id, kind, episode) = (self.request.id.clone(), self.request.kind.clone(), self.request.episode.clone());
@@ -1037,10 +1054,15 @@ impl Render for Player {
         });
 
         let title_bar = (!fullscreen).then(|| crate::ui::title_bar("player-title-bar"));
+        if let Some(host) = &self.host {
+            host.fit();
+        }
+        let hosted = self.host.is_some();
         div()
             .size_full()
             .relative()
-            .bg(gpui::black())
+            // With a child window, the video is under the player: the player paints nothing where it shows.
+            .when(!hosted, |d| d.bg(gpui::black()))
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::toggle_pause))
@@ -1056,7 +1078,7 @@ impl Render for Player {
             .on_action(cx.listener(Self::subtitles_earlier))
             .on_action(cx.listener(Self::subtitles_later))
             .children(self.video.clone())
-            .when(self.video.is_none(), |d| {
+            .when(self.video.is_none() && !hosted, |d| {
                 d.child(
                     div()
                         .absolute()

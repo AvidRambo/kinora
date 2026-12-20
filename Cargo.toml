@@ -10,10 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-# GPUI from git, pinned to one commit.
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "b0c463b31c2548c3387f92b499a9b180a73968be" }
+# GPUI from git, pinned to one commit: zed-industries/gpui b0c463b with one change (AvidRambo/gpui, branch kinora):
+# on Windows its content is composited over child windows, so the video's window sits under the player's controls.
+gpui = { git = "https://github.com/AvidRambo/gpui", rev = "61662cf9677c914de7ee0bf582c0823542dd7612" }
 # runtime_shaders: the Metal shaders compile when the app starts, so building needs no Metal toolchain.
-gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "b0c463b31c2548c3387f92b499a9b180a73968be", features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { git = "https://github.com/AvidRambo/gpui", rev = "61662cf9677c914de7ee0bf582c0823542dd7612", features = ["font-kit", "runtime_shaders"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 smallvec = "1"
 serde = { version = "1", features = ["derive"] }
@@ -28,6 +29,11 @@ unicode-segmentation = "1"
 futures = "0.3"
 # Local days and times for the calendar (already in the build through GPUI).
 jiff = "1"
+
+[target.'cfg(windows)'.dependencies]
+# The video's child window (src/video_host.rs).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+raw-window-handle = "0.6"
 
 [build-dependencies]
 cc = "1"

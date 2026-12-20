@@ -28,8 +28,9 @@ down() { scp -q -i "$KEY" -o UserKnownHostsFile="$KNOWN" -o BatchMode=yes "$USER
 push() {
   tarball=$(mktemp -t kinora).tar
   { git ls-files; git ls-files --others --exclude-standard; echo backend.env; } | sort -u | grep -v '^target/' | grep -v '^windows.env$' | tar -cf "$tarball" -T -
+  on 'New-Item -ItemType Directory -Force C:\build\kinora | Out-Null'
   up "$tarball" C:/build/kinora.tar
-  on 'New-Item -ItemType Directory -Force C:\build\kinora | Out-Null; tar -xf C:\build\kinora.tar -C C:\build\kinora; Remove-Item C:\build\kinora.tar; "pushed"'
+  on 'tar -xf C:\build\kinora.tar -C C:\build\kinora; Remove-Item C:\build\kinora.tar; "pushed"'
   rm -f "$tarball"
 }
 
