@@ -551,6 +551,41 @@ impl Player {
         cx.emit(PlayerEvent::Closed);
     }
 
+    /// The mouse moving with the seek bar or the volume held: they follow it. A button already let go (outside the
+    /// window, say) ends the drag where it was.
+    fn drag_move(&mut self, event: &MouseMoveEvent, volume_left: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let held = event.pressed_button == Some(MouseButton::Left);
+        if self.setting_volume {
+            if held {
+                let v = self.volume_at(f32::from(event.position.x), volume_left);
+                self.mpv.set("volume", &format!("{v:.0}"));
+                self.mpv.set("mute", "no");
+            } else {
+                self.setting_volume = false;
+            }
+        }
+        if let Some(fraction) = self.scrubbing {
+            if held {
+                self.scrubbing = Some(self.fraction_at(f32::from(event.position.x), window));
+            } else {
+                self.scrubbing = None;
+                self.seek_to(fraction);
+            }
+            cx.notify();
+        }
+        self.show_controls(cx);
+    }
+
+    /// The button let go: a drag along the seek bar goes there.
+    fn drag_end(&mut self, event: &gpui::MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.setting_volume = false;
+        if self.scrubbing.take().is_some() {
+            let fraction = self.fraction_at(f32::from(event.position.x), window);
+            self.seek_to(fraction);
+            cx.notify();
+        }
+    }
+
     fn seek_to(&mut self, fraction: f32) {
         if self.duration > 0. {
             let target = (fraction.clamp(0., 1.) as f64 * self.duration).max(0.);
@@ -855,31 +890,8 @@ impl Render for Player {
             .absolute()
             .inset_0()
             .occlude()
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
-                if this.setting_volume && event.pressed_button == Some(MouseButton::Left) {
-                    let v = this.volume_at(f32::from(event.position.x), volume_left);
-                    this.mpv.set("volume", &format!("{v:.0}"));
-                    this.mpv.set("mute", "no");
-                }
-                if let Some(_) = this.scrubbing
-                    && event.pressed_button == Some(MouseButton::Left)
-                {
-                    this.scrubbing = Some(this.fraction_at(f32::from(event.position.x), window));
-                    cx.notify();
-                }
-                this.show_controls(cx);
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
-                    this.setting_volume = false;
-                    if this.scrubbing.take().is_some() {
-                        let f = this.fraction_at(f32::from(event.position.x), window);
-                        this.seek_to(f);
-                        cx.notify();
-                    }
-                }),
-            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| this.drag_move(event, volume_left, window, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| this.drag_end(event, window, cx)))
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 if this.menu.take().is_some() {
                     cx.notify();
@@ -1030,7 +1042,10 @@ impl Render for Player {
             .flex_col()
             .gap(px(10.))
             .bg(linear_gradient(0., linear_color_stop(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.8 }, 0.), linear_color_stop(gpui::transparent_black(), 1.)))
-            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| this.show_controls(cx)))
+            // The controls are over the video's surface and keep the mouse from it: a drag along the bar or the volume,
+            // and the release that ends it, are theirs to follow too. (Released here, a seek used to go nowhere.)
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| this.drag_move(event, volume_left, window, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| this.drag_end(event, window, cx)))
             .child(bar)
             .child(buttons);
 
