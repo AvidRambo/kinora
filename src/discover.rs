@@ -719,29 +719,35 @@ impl Discover {
         if entries.is_empty() || !self.query.is_empty() {
             return None;
         }
-        let tiles: Vec<(String, Option<String>, Option<String>, f32, Option<crate::imdb::Rating>)> = entries
+        let tiles: Vec<(String, Option<String>, Option<String>, f32, Option<crate::imdb::Rating>, String, Option<String>)> = entries
             .iter()
             .map(|p| {
                 let item = store.library.get(&p.content_id);
                 let looked_up = store.titles.get(&p.content_id);
+                let episode = match (p.season, p.episode) {
+                    (Some(s), Some(e)) => Some(format!("S{s} · E{e}")),
+                    _ => None,
+                };
                 (
                     p.content_id.clone(),
                     item.and_then(|i| i.name.clone()).or_else(|| looked_up.map(|t| t.0.clone())),
                     item.and_then(|i| i.background.clone().or_else(|| i.poster.clone())).or_else(|| looked_up.and_then(|t| t.1.clone())),
                     p.fraction(),
                     store.rating(&p.content_id),
+                    p.content_type.clone(),
+                    episode,
                 )
             })
             .collect();
         let children: Vec<AnyElement> = tiles
             .into_iter()
             .enumerate()
-            .map(|(i, (id, name, art, fraction, rating))| {
+            .map(|(i, (id, name, art, fraction, rating, kind, episode))| {
                 let art = art.unwrap_or_else(|| format!("https://images.metahub.space/background/medium/{id}/img"));
                 let image = images::get(&art, 560, cx);
                 let preview = MetaPreview {
                     id: id.clone(),
-                    kind: "movie".into(),
+                    kind,
                     name: name.clone().unwrap_or_default(),
                     poster: None,
                     background: Some(art.clone()),
@@ -793,7 +799,14 @@ impl Discover {
                             )
                             .when(chosen, |d| d.child(crate::grid::ring(12.))),
                     )
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).truncate().child(name.unwrap_or(id)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().min_w_0().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).truncate().child(name.unwrap_or(id)))
+                            .when_some(episode, |d, e| d.child(div().flex_none().text_size(px(13.)).text_color(TEXT2).child(e))),
+                    )
                     .into_any_element()
             })
             .collect();

@@ -6,7 +6,7 @@ A small, fast, unofficial client for [Nuvio](https://nuvio.tv) on the Mac. Nativ
 (the UI framework behind the Zed editor), with an mpv player built in.
 
 It signs in to your **Nuvio account** and uses your **Stremio addons**, so your library, Continue Watching and
-watched marks stay in sync with Nuvio on your phone and TV. It does one thing: find a movie and play it, fast.
+watched marks stay in sync with Nuvio on your phone and TV. It does one thing: find something to watch and play it, fast.
 
 > Unofficial. Not made by or affiliated with the Nuvio team. It talks to Nuvio's own backend the way the official
 > apps do; see [Backend](#backend).
@@ -41,7 +41,7 @@ Speed is the feature. Every decision here is checked against it:
 
 ## Philosophy
 
-- **Do one thing well.** Movies: search, discover, pick a stream, play. A feature has to earn its place, and
+- **Do one thing well.** Search, discover, pick a stream, play. A feature has to earn its place, and
   "Nuvio has it" is not a reason.
 - **Native all the way down.** One Rust binary, drawn by Metal through GPUI. No JVM, no Electron, no web view.
 - **The player is the product.** libmpv draws into a native layer that GPUI composites under its own UI, so the
@@ -65,7 +65,11 @@ Speed is the feature. Every decision here is checked against it:
 - **Continue Watching** and **Library**, synced with your Nuvio account.
 - **A movie's page**, edge to edge: backdrop, logo, facts, Play/Resume, trailer, watched, library, and beside them
   every stream from every addon, filtered by addon and quality.
-- **Library** with All / Movies / Series. (Series show their details; episodes are [#2](https://github.com/AvidRambo/kinora/issues/2).)
+- **Library** with All / Movies / Series.
+- **Series**: a series' page lists its seasons and episodes (still, title, air date, watched, how far you got), and
+  picks up where you left off ("Resume S2 E6", "Play S2 E7"). Choosing an episode shows its streams. Near the end of an
+  episode the player offers the next one, and goes on to it by itself when one ends, from the same release when the
+  addon has it. Episodes in progress are in Continue Watching, and progress and watched marks sync with Nuvio.
 - **Calendar** of what is coming from your library: new episodes of its series and release dates of its movies, by
   month, with the chosen day's titles beside it. Series come from the calendar Nuvio keeps in your account (so it
   shows at once, and matches your phone and TV); what isn't there yet is asked of your addons and saved back for

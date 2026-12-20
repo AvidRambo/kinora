@@ -103,6 +103,8 @@ struct Saved {
     ratings: HashMap<String, String>,
     #[serde(default)]
     profiles: Vec<Profile>,
+    #[serde(default)]
+    episodes_watched: Vec<Watched>,
 }
 
 pub struct Store {
@@ -115,6 +117,8 @@ pub struct Store {
     pub library: HashMap<String, LibraryItem>,
     pub progress: HashMap<String, Progress>,
     pub watched: HashMap<String, Watched>,
+    /// Episodes marked watched, by their progress key ("tt0903747_s2e6").
+    pub episodes_watched: HashMap<String, Watched>,
     /// Names and artwork of what is in progress but not in the library, from the addons.
     pub titles: HashMap<String, (String, Option<String>)>,
     pub player: PlayerPrefs,
@@ -177,6 +181,7 @@ impl Store {
             library: HashMap::new(),
             progress: HashMap::new(),
             watched: HashMap::new(),
+            episodes_watched: HashMap::new(),
             titles: HashMap::new(),
             player: PlayerPrefs::default(),
             ratings: HashMap::new(),
@@ -224,6 +229,7 @@ impl Store {
         self.library.clear();
         self.progress.clear();
         self.watched.clear();
+        self.episodes_watched.clear();
         cx.emit(StoreEvent::AddonsChanged);
         cx.notify();
     }
@@ -239,6 +245,7 @@ impl Store {
         self.library.clear();
         self.progress.clear();
         self.watched.clear();
+        self.episodes_watched.clear();
         self.cursors = (None, None, None);
         self.load_saved();
         self.fetch_manifests(cx);
@@ -327,16 +334,26 @@ impl Store {
             }
         }
         if let Some(items) = pulled.watched {
-            self.watched = items.into_iter().filter(|w| w.season.is_none()).map(|w| (w.content_id.clone(), w)).collect();
+            let (episodes, titles): (Vec<Watched>, Vec<Watched>) = items.into_iter().partition(|w| w.season.is_some());
+            self.watched = titles.into_iter().map(|w| (w.content_id.clone(), w)).collect();
+            self.episodes_watched = episodes.into_iter().filter_map(|w| Some((episode_key(&w.content_id, w.season?, w.episode?), w))).collect();
         }
         for d in pulled.watched_deltas {
-            if d.row.season.is_some() {
-                continue;
-            }
-            if d.is_delete() {
-                self.watched.remove(&d.row.content_id);
-            } else {
-                self.watched.insert(d.row.content_id.clone(), d.row);
+            match (d.row.season, d.row.episode) {
+                (Some(season), Some(episode)) => {
+                    let key = episode_key(&d.row.content_id, season, episode);
+                    if d.is_delete() {
+                        self.episodes_watched.remove(&key);
+                    } else {
+                        self.episodes_watched.insert(key, d.row);
+                    }
+                }
+                _ if d.is_delete() => {
+                    self.watched.remove(&d.row.content_id);
+                }
+                _ => {
+                    self.watched.insert(d.row.content_id.clone(), d.row);
+                }
             }
         }
         self.cursors = pulled.cursors;
@@ -425,7 +442,7 @@ impl Store {
         self.progress.get(id).filter(|p| p.fraction() < 0.9)
     }
 
-    /// Movies started and not finished, newest first.
+    /// Movies started and not finished, and series whose latest episode is started and not finished, newest first.
     pub fn continue_watching(&self) -> Vec<Progress> {
         let mut list: Vec<Progress> = self
             .progress
@@ -433,9 +450,76 @@ impl Store {
             .filter(|p| p.content_type == "movie" && p.position > 0 && p.fraction() < 0.9 && !self.watched.contains_key(&p.content_id))
             .cloned()
             .collect();
+        let mut series: HashMap<&str, &Progress> = HashMap::new();
+        for p in self.progress.values().filter(|p| p.content_type == "series" && p.season.is_some()) {
+            if series.get(p.content_id.as_str()).is_none_or(|q| p.last_watched > q.last_watched) {
+                series.insert(&p.content_id, p);
+            }
+        }
+        list.extend(
+            series
+                .into_values()
+                .filter(|p| p.position > 0 && p.fraction() < 0.9 && !self.is_episode_watched(&p.content_id, p.season.unwrap_or(0), p.episode.unwrap_or(0)))
+                .cloned(),
+        );
         list.sort_by(|a, b| b.last_watched.cmp(&a.last_watched));
         list.truncate(20);
         list
+    }
+
+    pub fn episode_progress(&self, id: &str, season: i64, episode: i64) -> Option<&Progress> {
+        self.progress.get(&episode_key(id, season, episode))
+    }
+
+    /// Marked watched, or played to the end.
+    pub fn is_episode_watched(&self, id: &str, season: i64, episode: i64) -> bool {
+        let key = episode_key(id, season, episode);
+        self.episodes_watched.contains_key(&key) || self.progress.get(&key).is_some_and(|p| p.fraction() >= 0.9)
+    }
+
+    /// The series' episode touched last (played or marked watched), and whether it was finished.
+    pub fn last_episode(&self, id: &str) -> Option<(i64, i64, bool)> {
+        let played = self
+            .progress
+            .values()
+            .filter(|p| p.content_id == id && p.season.is_some())
+            .map(|p| (p.last_watched, p.season.unwrap_or(0), p.episode.unwrap_or(0)));
+        let marked = self
+            .episodes_watched
+            .values()
+            .filter(|w| w.content_id == id)
+            .map(|w| (w.watched_at.unwrap_or(0), w.season.unwrap_or(0), w.episode.unwrap_or(0)));
+        let (_, season, episode) = played.chain(marked).max_by_key(|(at, s, e)| (*at, *s, *e))?;
+        Some((season, episode, self.is_episode_watched(id, season, episode)))
+    }
+
+    pub fn toggle_episode_watched(&mut self, id: &str, season: i64, episode: i64, title: &str, cx: &mut Context<Self>) {
+        let account = self.account.clone();
+        let profile = self.profile;
+        let key = episode_key(id, season, episode);
+        if self.is_episode_watched(id, season, episode) {
+            self.episodes_watched.remove(&key);
+            // Played to the end counts as watched: unmarking it forgets that the end was reached.
+            if let Some(p) = self.progress.get_mut(&key).filter(|p| p.fraction() >= 0.9) {
+                p.position = 0;
+            }
+            let id = id.to_string();
+            cx.background_spawn(async move { account.delete_watched_episode(profile, &id, season, episode) }).detach();
+        } else {
+            let item = Watched {
+                content_id: id.to_string(),
+                content_type: "series".into(),
+                title: Some(title.to_string()),
+                season: Some(season),
+                episode: Some(episode),
+                watched_at: Some(account::now_ms()),
+            };
+            self.episodes_watched.insert(key, item.clone());
+            cx.background_spawn(async move { account.push_watched(profile, &item) }).detach();
+        }
+        self.save();
+        cx.emit(StoreEvent::Changed);
+        cx.notify();
     }
 
     /// A title's IMDb rating and votes, from IMDb's own file; failing that, the rating its catalog or the library
@@ -516,7 +600,8 @@ impl Store {
 
     /// Every addon's streams for a title, fetched ahead of it being opened (once per ten minutes).
     pub fn prefetch_streams(&mut self, id: &str, kind: &str, cx: &mut Context<Self>) {
-        if self.fresh_streams(id).is_some() || !self.streams_asked.insert(id.to_string()) {
+        // A series has no streams of its own: its episodes do, and one is chosen on its page.
+        if kind == "series" || self.fresh_streams(id).is_some() || !self.streams_asked.insert(id.to_string()) {
             return;
         }
         let addons: Vec<Addon> = self.addons.iter().filter(|a| a.serves("stream", kind, id)).cloned().collect();
@@ -569,36 +654,48 @@ impl Store {
 
     /// Where playback is, kept here at once and sent to the account (the player calls this every so often,
     /// and on pause and stop).
-    pub fn record_progress(&mut self, id: &str, kind: &str, position_ms: i64, duration_ms: i64, cx: &mut Context<Self>) {
+    pub fn record_progress(&mut self, id: &str, kind: &str, episode: Option<&EpisodeRef>, position_ms: i64, duration_ms: i64, cx: &mut Context<Self>) {
         if position_ms < 1000 || duration_ms < 121_000 {
             return;
         }
         let finished = position_ms as f64 >= duration_ms as f64 * 0.9;
+        // An episode is kept under Nuvio's own key for it ("tt0903747_s2e6"), with its video's id.
+        let key = match episode {
+            Some(e) => episode_key(id, e.season, e.episode),
+            None => id.to_string(),
+        };
         let entry = Progress {
             content_id: id.to_string(),
             content_type: kind.to_string(),
-            video_id: Some(id.to_string()),
-            season: None,
-            episode: None,
+            video_id: Some(episode.map(|e| e.video_id.clone()).unwrap_or_else(|| id.to_string())),
+            season: episode.map(|e| e.season),
+            episode: episode.map(|e| e.episode),
             position: if finished { duration_ms } else { position_ms },
             duration: duration_ms,
             last_watched: account::now_ms(),
-            progress_key: Some(id.to_string()),
+            progress_key: Some(key.clone()),
         };
-        self.progress.insert(id.to_string(), entry.clone());
+        self.progress.insert(key.clone(), entry.clone());
         let account = self.account.clone();
         let profile = self.profile;
         let mut watched = None;
-        if finished && !self.watched.contains_key(id) {
+        let already = match episode {
+            Some(_) => self.episodes_watched.contains_key(&key),
+            None => self.watched.contains_key(id),
+        };
+        if finished && !already {
             let item = Watched {
                 content_id: id.to_string(),
                 content_type: kind.to_string(),
                 title: self.library.get(id).and_then(|i| i.name.clone()),
-                season: None,
-                episode: None,
+                season: episode.map(|e| e.season),
+                episode: episode.map(|e| e.episode),
                 watched_at: Some(account::now_ms()),
             };
-            self.watched.insert(id.to_string(), item.clone());
+            match episode {
+                Some(_) => self.episodes_watched.insert(key.clone(), item.clone()),
+                None => self.watched.insert(id.to_string(), item.clone()),
+            };
             watched = Some(item);
         }
         cx.background_spawn(async move {
@@ -691,6 +788,11 @@ impl Store {
         self.player = saved.player;
         self.ratings = saved.ratings;
         self.profiles = saved.profiles;
+        self.episodes_watched = saved
+            .episodes_watched
+            .into_iter()
+            .filter_map(|w| Some((episode_key(&w.content_id, w.season?, w.episode?), w)))
+            .collect();
     }
 
     fn save(&self) {
@@ -706,6 +808,7 @@ impl Store {
             player: self.player.clone(),
             ratings: self.ratings.clone(),
             profiles: self.profiles.clone(),
+            episodes_watched: self.episodes_watched.values().cloned().collect(),
         };
         let path = saved_path(self.profile);
         let temp = path.with_extension("tmp");
@@ -715,6 +818,20 @@ impl Store {
             let _ = std::fs::rename(&temp, &path);
         }
     }
+}
+
+/// Nuvio's key for an episode's progress and watched mark.
+pub fn episode_key(id: &str, season: i64, episode: i64) -> String {
+    format!("{id}_s{season}e{episode}")
+}
+
+/// An episode being played: its place in the series and the video id addons know it by ("tt0903747:2:6").
+#[derive(Clone, Debug, PartialEq)]
+pub struct EpisodeRef {
+    pub season: i64,
+    pub episode: i64,
+    pub video_id: String,
+    pub title: Option<String>,
 }
 
 fn saved_path(profile: i64) -> std::path::PathBuf {

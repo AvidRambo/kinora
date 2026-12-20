@@ -188,6 +188,14 @@ impl Shell {
                 this.player = None;
                 cx.notify();
             }
+            // The series' page, still open under the player, finds the next episode's stream and plays it.
+            PlayerEvent::Next => {
+                this.player = None;
+                if let Some(details) = this.details.clone() {
+                    details.update(cx, |d, cx| d.play_next(cx));
+                }
+                cx.notify();
+            }
         })
         .detach();
         self.player = Some(player);

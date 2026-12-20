@@ -50,7 +50,14 @@ pub fn bindings() -> Vec<KeyBinding> {
 
 pub enum PlayerEvent {
     Closed,
+    /// The next episode, asked for (its button) or reached (this one ended).
+    Next,
 }
+
+/// Seconds before the end when the next episode is offered: the credits.
+const NEXT_OFFER: f64 = 60.;
+/// How long the next episode waits after one ends, for a chance to stay.
+const NEXT_WAIT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
@@ -108,6 +115,9 @@ pub struct Player {
     scrubbing: Option<f32>,
     error: Option<String>,
     saved_at: Instant,
+    /// The episode ended and the next one starts soon.
+    ended: bool,
+    _next: Option<Task<()>>,
     _events: Task<()>,
     _hide: Option<Task<()>>,
 }
@@ -272,6 +282,8 @@ impl Player {
             scrubbing: None,
             error: None,
             saved_at: Instant::now(),
+            ended: false,
+            _next: None,
             _events: events,
             _hide: None,
         };
@@ -314,6 +326,17 @@ impl Player {
                     }
                     if eof {
                         self.save(cx);
+                        if self.request.next.is_some() && !self.ended {
+                            self.ended = true;
+                            self._next = Some(cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(NEXT_WAIT).await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.ended {
+                                        this.next(cx);
+                                    }
+                                });
+                            }));
+                        }
                     }
                 }
                 Event::Shutdown => {}
@@ -376,9 +399,69 @@ impl Player {
         if self.duration <= 0. || self.request.trailer {
             return;
         }
-        let (id, kind) = (self.request.id.clone(), self.request.kind.clone());
+        let (id, kind, episode) = (self.request.id.clone(), self.request.kind.clone(), self.request.episode.clone());
         let (position, duration) = ((self.position * 1000.) as i64, (self.duration * 1000.) as i64);
-        self.store.update(cx, |store, cx| store.record_progress(&id, &kind, position, duration, cx));
+        self.store.update(cx, |store, cx| store.record_progress(&id, &kind, episode.as_ref(), position, duration, cx));
+    }
+
+    /// On to the next episode: this one's place is kept, and the series' page finds the next one's stream.
+    pub fn next(&mut self, cx: &mut Context<Self>) {
+        self.ended = false;
+        self.save(cx);
+        self.mpv.command(&["stop"]);
+        cx.emit(PlayerEvent::Next);
+    }
+
+    /// The card that offers the next episode: in the credits, and when the episode has ended.
+    fn next_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let next = self.request.next.as_ref()?;
+        let credits = self.duration > 0. && self.duration - self.position < NEXT_OFFER && self.position > 0.;
+        if !(credits || self.ended) {
+            return None;
+        }
+        let label = match &next.title {
+            Some(title) => format!("S{} · E{}  {}", next.season, next.episode, title),
+            None => format!("S{} · E{}", next.season, next.episode),
+        };
+        Some(
+            div()
+                .id("next-episode")
+                .occlude()
+                .absolute()
+                .right(px(BAR_PAD))
+                .bottom(px(150.))
+                .max_w(px(420.))
+                .px(px(18.))
+                .py(px(14.))
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .rounded(px(14.))
+                .bg(ACCENT)
+                .cursor_pointer()
+                .shadow_lg()
+                .hover(|s| s.opacity(0.9))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.next(cx);
+                }))
+                .child(ui::icon("play", 20., ON_ACCENT))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.6 })
+                                .child(if self.ended { "Next episode, starting now" } else { "Next episode" }),
+                        )
+                        .child(div().truncate().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(ON_ACCENT).child(label)),
+                )
+                .into_any_element(),
+        )
     }
 
     fn show_controls(&mut self, cx: &mut Context<Self>) {
@@ -990,6 +1073,7 @@ impl Render for Player {
             .children(title_bar)
             .children(middle)
             .when(shown, |d| d.child(top).child(bottom))
+            .children(self.next_card(cx))
             .when_some(self.menu.filter(|_| shown), |d, menu| d.child(self.menu_panel(menu, cx)))
     }
 }

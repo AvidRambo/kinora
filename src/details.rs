@@ -1,5 +1,6 @@
-//! A movie: its backdrop and facts, what to do with it (play or resume, watched, library), and every stream
-//! the addons offer for it, arriving addon by addon.
+//! A movie or a series: its backdrop and facts, what to do with it (play or resume, watched, library), and every
+//! stream the addons offer, arriving addon by addon. A series lists its seasons and episodes beside it, and an
+//! episode chosen there shows its streams.
 
 use gpui::{
     AnimationExt as _,
@@ -9,9 +10,9 @@ use gpui::{
 
 use crate::{
     account::LibraryItem,
-    addon::{Addon, MetaDetail, MetaPreview, Stream, Subtitle, Trailer},
+    addon::{Addon, MetaDetail, MetaPreview, Stream, Subtitle, Trailer, Video},
     images,
-    store::{Store, StoreEvent},
+    store::{EpisodeRef, Store, StoreEvent},
     theme::*,
     ui,
 };
@@ -32,6 +33,20 @@ pub struct PlayRequest {
     pub art: Option<String>,
     /// A trailer: played from YouTube, and not kept as progress or in the library.
     pub trailer: bool,
+    /// The episode, for a series; and the one after it, which the player offers at the end.
+    pub episode: Option<EpisodeRef>,
+    pub next: Option<EpisodeRef>,
+    /// The addon the stream came from, so the next episode can come from the same place.
+    pub addon: Option<String>,
+}
+
+/// Which stream to play by itself once the streams arrive: any (the Play button), or, for the next episode, the one
+/// in the same binge group (Stremio's way of saying "the same release, next episode"), else the same addon's first.
+#[derive(Clone)]
+struct AutoPick {
+    binge_group: Option<String>,
+    addon: Option<String>,
+    any: bool,
 }
 
 struct Group {
@@ -61,6 +76,12 @@ pub struct Details {
     pub start_over: bool,
     /// The streams are being fetched ahead already: they are taken from the store when they arrive.
     waiting_for_prefetch: bool,
+    /// A series: the season shown, and the episode chosen (its streams are shown).
+    season: Option<i64>,
+    episode: Option<Video>,
+    autoplay: Option<AutoPick>,
+    /// What was played last from here, for its next episode.
+    last_request: Option<PlayRequest>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -126,6 +147,10 @@ impl Details {
                 quality_menu: false,
                 start_over: false,
                 waiting_for_prefetch: false,
+                season: None,
+                episode: None,
+                autoplay: None,
+                last_request: None,
             };
         this.load(cx);
         this
@@ -148,16 +173,150 @@ impl Details {
             self.store.update(cx, |s, cx| s.prefetch_meta(&i, &k, cx));
         }
         self.load_streams(cx);
+        if kind == "series" {
+            // Subtitles come per episode, when one is chosen.
+            return;
+        }
+        self.load_subtitles(addons, kind, id, cx);
+    }
 
+    fn load_subtitles(&mut self, addons: Vec<Addon>, kind: String, id: String, cx: &mut Context<Self>) {
+        self.subtitles.clear();
         let subtitle_addons: Vec<Addon> = addons.iter().filter(|a| a.serves("subtitles", &kind, &id)).cloned().collect();
+        let asked = id.clone();
         let task = cx.background_spawn(async move {
+            let id = asked;
             subtitle_addons.iter().flat_map(|a| a.subtitles(&kind, &id).unwrap_or_default()).collect::<Vec<_>>()
         });
         cx.spawn(async move |this, cx| {
             let subtitles = task.await;
-            let _ = this.update(cx, |this, _| this.subtitles = subtitles);
+            let _ = this.update(cx, |this, _| {
+                if this.stream_id() == id {
+                    this.subtitles = subtitles;
+                }
+            });
         })
         .detach();
+    }
+
+    /// What streams are asked for: the movie, or the chosen episode's video ("tt0903747:2:6").
+    fn stream_id(&self) -> String {
+        match &self.episode {
+            Some(video) => video.id.clone(),
+            None => self.preview.id.clone(),
+        }
+    }
+
+    /// The series' episodes in order, specials (season 0) last.
+    fn episodes(&self) -> Vec<Video> {
+        let mut videos: Vec<Video> = self.meta.as_ref().map(|m| m.videos.clone()).unwrap_or_default();
+        videos.sort_by_key(|v| (v.season == 0, v.season, v.episode));
+        videos.dedup_by_key(|v| (v.season, v.episode));
+        videos
+    }
+
+    fn seasons(&self) -> Vec<i64> {
+        let mut seasons: Vec<i64> = self.episodes().iter().map(|v| v.season).collect();
+        seasons.dedup();
+        seasons
+    }
+
+    /// Out already, or with no date (an addon that gives none is trusted to list only what is out).
+    fn aired(video: &Video) -> bool {
+        let zone = jiff::tz::TimeZone::system();
+        video.released.as_deref().and_then(|r| crate::calendar::when(r, &zone)).is_none_or(|w| w.ms <= crate::account::now_ms())
+    }
+
+    /// The episode after this one, when it is out.
+    fn after(&self, video: &Video) -> Option<Video> {
+        let episodes = self.episodes();
+        let at = episodes.iter().position(|v| v.season == video.season && v.episode == video.episode)?;
+        episodes.get(at + 1).filter(|v| (v.season != 0 || video.season == 0) && Self::aired(v)).cloned()
+    }
+
+    /// Where to pick the series up: the episode in progress, else the one after the last watched, else the first.
+    fn next_up(&self, cx: &gpui::App) -> Option<(Video, i64)> {
+        let episodes = self.episodes();
+        let store = self.store.read(cx);
+        let id = &self.preview.id;
+        if let Some((season, episode, finished)) = store.last_episode(id)
+            && let Some(video) = episodes.iter().find(|v| v.season == season && v.episode == episode)
+        {
+            if !finished {
+                let at = store.episode_progress(id, season, episode).map(|p| p.position).unwrap_or(0);
+                return Some((video.clone(), at));
+            }
+            if let Some(next) = self.after(video) {
+                return Some((next, 0));
+            }
+        }
+        episodes.iter().find(|v| v.season != 0 && Self::aired(v)).or(episodes.first()).cloned().map(|v| (v, 0))
+    }
+
+    fn episode_ref(video: &Video) -> EpisodeRef {
+        EpisodeRef { season: video.season, episode: video.episode, video_id: video.id.clone(), title: video.title.clone() }
+    }
+
+    /// An episode chosen: its streams and subtitles are asked for.
+    fn choose_episode(&mut self, video: Video, cx: &mut Context<Self>) {
+        self.season = Some(video.season);
+        let changed = self.episode.as_ref().is_none_or(|v| v.id != video.id);
+        self.episode = Some(video.clone());
+        self.addon_filter = None;
+        self.limit = PAGE;
+        if changed {
+            self.load_streams_now(false, cx);
+            let addons = self.store.read(cx).addons.clone();
+            self.load_subtitles(addons, "series".into(), video.id.clone(), cx);
+        }
+        cx.notify();
+    }
+
+    fn back_to_episodes(&mut self, cx: &mut Context<Self>) {
+        self.episode = None;
+        self.autoplay = None;
+        self.generation += 1;
+        self.groups.clear();
+        cx.notify();
+    }
+
+    /// From the player: the episode after the one that played, from the same release when its addon has it.
+    pub fn play_next(&mut self, cx: &mut Context<Self>) {
+        let Some(last) = self.last_request.clone() else { return };
+        let Some(next) = last.next.clone() else { return };
+        let Some(video) = self.episodes().into_iter().find(|v| v.season == next.season && v.episode == next.episode) else { return };
+        self.start_over = false;
+        self.autoplay = Some(AutoPick { binge_group: last.stream.hints.binge_group.clone(), addon: last.addon.clone(), any: false });
+        self.choose_episode(video, cx);
+        self.try_autoplay(cx);
+    }
+
+    /// Plays the stream an AutoPick asks for, once it is there.
+    fn try_autoplay(&mut self, cx: &mut Context<Self>) {
+        let Some(pick) = self.autoplay.clone() else { return };
+        let done = !self.waiting_for_prefetch && self.groups.iter().all(|g| !g.loading);
+        let found = if pick.any {
+            self.groups.iter().find_map(|g| g.streams.first().map(|s| (s.clone(), g.addon.clone())))
+        } else {
+            let binge = pick.binge_group.as_ref().and_then(|b| {
+                self.groups.iter().find_map(|g| g.streams.iter().find(|s| s.hints.binge_group.as_ref() == Some(b)).map(|s| (s.clone(), g.addon.clone())))
+            });
+            match binge {
+                Some(found) => Some(found),
+                None if done => {
+                    let same = pick.addon.as_ref().and_then(|a| self.groups.iter().find(|g| &g.addon == a)).and_then(|g| g.streams.first().map(|s| (s.clone(), g.addon.clone())));
+                    same.or_else(|| self.groups.iter().find_map(|g| g.streams.first().map(|s| (s.clone(), g.addon.clone()))))
+                }
+                None => None,
+            }
+        };
+        if let Some((stream, addon)) = found {
+            self.autoplay = None;
+            self.play(stream, Some(addon), cx);
+        } else if done {
+            // Nothing to play: the list stays, to choose from.
+            self.autoplay = None;
+        }
     }
 
     /// Every addon's streams, asked again (the refresh button asks here too).
@@ -172,10 +331,15 @@ impl Details {
         let generation = self.generation;
         self.groups.clear();
         self.waiting_for_prefetch = false;
-        let id = self.preview.id.clone();
+        if self.kind() == "series" && self.episode.is_none() {
+            cx.notify();
+            return;
+        }
+        let id = self.stream_id();
         if !again {
             if let Some(groups) = self.store.read(cx).fresh_streams(&id).cloned() {
                 self.adopt(groups);
+                self.try_autoplay(cx);
                 cx.notify();
                 return;
             }
@@ -210,9 +374,10 @@ impl Details {
                             .iter()
                             .map(|g| crate::store::StreamGroup { addon: g.addon.clone(), streams: g.streams.clone(), error: g.error.clone() })
                             .collect();
-                        let id = this.preview.id.clone();
+                        let id = this.stream_id();
                         this.store.update(cx, |s, _| s.keep_streams(&id, kept));
                     }
+                    this.try_autoplay(cx);
                     cx.notify();
                 });
             })
@@ -386,23 +551,45 @@ impl Details {
         }
     }
 
-    fn play(&mut self, stream: Stream, cx: &mut Context<Self>) {
-        let start_ms = if self.start_over { 0 } else { self.store.read(cx).progress_of(&self.preview.id).map(|p| p.position).unwrap_or(0) };
+    fn play(&mut self, stream: Stream, addon: Option<String>, cx: &mut Context<Self>) {
+        let episode = self.episode.clone();
+        let start_ms = if self.start_over {
+            0
+        } else {
+            let store = self.store.read(cx);
+            match &episode {
+                Some(v) => store.episode_progress(&self.preview.id, v.season, v.episode).filter(|p| p.fraction() < 0.9).map(|p| p.position).unwrap_or(0),
+                None => store.progress_of(&self.preview.id).map(|p| p.position).unwrap_or(0),
+            }
+        };
         // Starting playback keeps it in the library, as Nuvio does, so Continue Watching has its artwork.
         if !self.store.read(cx).in_library(&self.preview.id) {
             let item = self.library_item();
             self.store.update(cx, |store, cx| store.toggle_library(item, cx));
         }
-        cx.emit(DetailsEvent::Play(PlayRequest {
+        let title = match &episode {
+            Some(v) => match &v.title {
+                Some(t) => format!("{} · S{} E{} · {}", self.title(), v.season, v.episode, t),
+                None => format!("{} · S{} E{}", self.title(), v.season, v.episode),
+            },
+            None => self.title(),
+        };
+        let request = PlayRequest {
             id: self.preview.id.clone(),
             kind: self.kind(),
-            title: self.title(),
+            title,
             stream,
             subtitles: self.subtitles.clone(),
             start_ms,
             art: self.meta.as_ref().and_then(|m| m.background.clone()),
             trailer: false,
-        }));
+            next: episode.as_ref().and_then(|v| self.after(v)).map(|v| Self::episode_ref(&v)),
+            episode: episode.as_ref().map(Self::episode_ref),
+            addon,
+        };
+        self.start_over = false;
+        self.last_request = Some(request.clone());
+        cx.emit(DetailsEvent::Play(request));
     }
 
     fn play_trailer(&mut self, trailer: Trailer, cx: &mut Context<Self>) {
@@ -437,6 +624,9 @@ impl Details {
             start_ms: 0,
             art: None,
             trailer: true,
+            episode: None,
+            next: None,
+            addon: None,
         }));
     }
 
@@ -502,8 +692,8 @@ impl Details {
         )
     }
 
-    fn first_stream(&self) -> Option<Stream> {
-        self.groups.iter().flat_map(|g| g.streams.first()).next().cloned()
+    fn first_stream(&self) -> Option<(Stream, String)> {
+        self.groups.iter().find_map(|g| g.streams.first().map(|s| (s.clone(), g.addon.clone())))
     }
 
     /// A stream as the addon describes it: its name lines in bold (addon, quality), then its details.
@@ -511,6 +701,7 @@ impl Details {
         let name = stream.name.clone().unwrap_or_default();
         let details = stream.details();
         let stream = stream.clone();
+        let addon = self.groups.get(group).map(|g| g.addon.clone());
         div()
             .id(("stream", group * 100_000 + index))
             .flex()
@@ -522,7 +713,7 @@ impl Details {
             .bg(CHIP)
             .hover(|s| s.bg(CHIP_HOVER))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.play(stream.clone(), cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.play(stream.clone(), addon.clone(), cx)))
             .children(name.lines().filter(|l| !l.trim().is_empty()).map(|line| {
                 div().text_size(px(14.)).line_height(px(19.)).font_weight(FontWeight::BOLD).text_color(TEXT).child(line.trim().to_string())
             }))
@@ -540,9 +731,14 @@ impl Render for Details {
             self.meta = self.store.read(cx).meta(&self.preview.id).cloned();
         }
         if self.waiting_for_prefetch
-            && let Some(groups) = self.store.read(cx).fresh_streams(&self.preview.id).cloned()
+            && let Some(groups) = self.store.read(cx).fresh_streams(&self.stream_id()).cloned()
         {
             self.adopt(groups);
+            cx.defer_in(window, |this, _, cx| this.try_autoplay(cx));
+        }
+        // A series opens on the season to pick up from.
+        if self.season.is_none() && self.meta.is_some() {
+            self.season = self.next_up(cx).map(|(v, _)| v.season).or_else(|| self.seasons().first().copied());
         }
         let width = f32::from(window.viewport_size().width);
         let scale = window.scale_factor();
@@ -576,9 +772,13 @@ impl Render for Details {
             facts.push(m.genres.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
         }
 
-        let play_label = match &progress {
+        let next_up = if kind_is_series(&self.preview.kind) { self.next_up(cx) } else { None };
+        let play_label = match (&next_up, &progress) {
+            (Some((v, _)), _) if self.start_over => format!("Play S{} E{} from the beginning", v.season, v.episode),
+            (Some((v, at)), _) if *at > 0 => format!("Resume S{} E{} · {}", v.season, v.episode, clock(at / 1000)),
+            (Some((v, _)), _) => format!("Play S{} E{}", v.season, v.episode),
             _ if self.start_over => "Play from the beginning".to_string(),
-            Some(p) if p.position > 0 => format!("Resume from {}", clock(p.position / 1000)),
+            (None, Some(p)) if p.position > 0 => format!("Resume from {}", clock(p.position / 1000)),
             _ => "Play".into(),
         };
         let first = self.first_stream();
@@ -639,6 +839,7 @@ impl Render for Details {
         let hero_top = (f32::from(window.viewport_size().height) * 0.24).max(48.);
         let errors: Vec<String> = self.groups.iter().filter_map(|g| g.error.as_ref().map(|e| format!("{}: {e}", g.addon))).collect();
         let series = kind == "series";
+        let streams_shown = !series || self.episode.is_some();
 
         // The movie, over its backdrop.
         let info = div()
@@ -694,14 +895,21 @@ impl Render for Details {
                                     .gap(px(10.))
                                     .when(!series, |d| {
                                         d.child(
-                                            ui::button("play", play_label, true).when(first.is_none(), |b| b.opacity(0.5)).on_click(cx.listener(
+                                            ui::button("play", play_label.clone(), true).when(first.is_none(), |b| b.opacity(0.5)).on_click(cx.listener(
                                                 move |this, _, _, cx| {
-                                                    if let Some(stream) = this.first_stream() {
-                                                        this.play(stream, cx);
+                                                    if let Some((stream, addon)) = this.first_stream() {
+                                                        this.play(stream, Some(addon), cx);
                                                     }
                                                 },
                                             )),
                                         )
+                                    })
+                                    .when_some(next_up.clone().filter(|_| series), |d, (video, _)| {
+                                        d.child(ui::button("play", play_label.clone(), true).on_click(cx.listener(move |this, _, _, cx| {
+                                            this.autoplay = Some(AutoPick { binge_group: None, addon: None, any: true });
+                                            this.choose_episode(video.clone(), cx);
+                                            this.try_autoplay(cx);
+                                        })))
                                     })
                                     .when_some(first_trailer, |d, trailer| {
                                         d.child(
@@ -760,8 +968,11 @@ impl Render for Details {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).child("Streams"))
-                    .when(!series, |d| d.child(filters)),
+                    .map(|d| match (series, self.episode.clone()) {
+                        (true, None) => d.child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).child("Episodes")).child(self.season_chips(cx)),
+                        (true, Some(video)) => d.child(self.episode_header(&video, cx)).child(filters),
+                        _ => d.child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).child("Streams")).child(filters),
+                    }),
             )
             .child(
                 div()
@@ -774,18 +985,16 @@ impl Render for Details {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .when(series, |d| {
-                        d.child(div().text_size(px(14.)).text_color(TEXT3).child("Episodes aren't in Kinora yet: series show their details only."))
-                    })
-                    .when(no_streams && !series, |d| {
+                    .when(series && self.episode.is_none(), |d| d.children(self.episode_rows(window, cx)))
+                    .when(no_streams && streams_shown, |d| {
                         d.child(div().text_size(px(14.)).text_color(TEXT3).child(if errors.is_empty() {
                             "No addon has a stream for this.".to_string()
                         } else {
                             errors.join("\n")
                         }))
                     })
-                    .when(!series && loading_streams, |d| d.children((0..5).map(skeleton_card)))
-                    .when(!series, |d| d.children(streams)),
+                    .when(streams_shown && loading_streams, |d| d.children((0..5).map(skeleton_card)))
+                    .when(streams_shown, |d| d.children(streams)),
             );
 
         div()
@@ -812,6 +1021,188 @@ impl Render for Details {
                 linear_color_stop(gpui::Rgba { r: 0., g: 0., b: 0., a: 0. }, 0.55),
             )))
             .child(div().relative().size_full().flex().child(info).child(panel))
+    }
+}
+
+fn kind_is_series(kind: &str) -> bool {
+    kind == "series"
+}
+
+impl Details {
+    fn season_chips(&self, cx: &mut Context<Self>) -> AnyElement {
+        let chosen = self.season;
+        let chips = self.seasons().into_iter().map(|season| {
+            let on = chosen == Some(season);
+            div()
+                .id(("season", season as u64))
+                .h(px(32.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(10.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(on, |d| d.bg(ACCENT).text_color(ON_ACCENT))
+                .when(!on, |d| d.bg(CHIP).text_color(TEXT).hover(|s| s.bg(CHIP_HOVER)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.season = Some(season);
+                    cx.notify();
+                }))
+                .child(if season == 0 { "Specials".to_string() } else { format!("Season {season}") })
+        });
+        div().flex().flex_wrap().gap(px(6.)).children(chips.collect::<Vec<_>>()).into_any_element()
+    }
+
+    /// The chosen episode, above its streams, with the way back to the list.
+    fn episode_header(&self, video: &Video, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("back-to-episodes")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT2)
+                    .hover(|s| s.text_color(TEXT))
+                    .on_click(cx.listener(|this, _, _, cx| this.back_to_episodes(cx)))
+                    .child(ui::icon("back", 14., TEXT2))
+                    .child(if video.season == 0 { "Specials".to_string() } else { format!("Season {}", video.season) }),
+            )
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT)
+                    .child(match &video.title {
+                        Some(t) => format!("E{} · {}", video.episode, t),
+                        None => format!("Episode {}", video.episode),
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The chosen season's episodes: a still, the title, when it aired (or airs), watched and how far.
+    fn episode_rows(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let season = self.season;
+        let episodes: Vec<Video> = self.episodes().into_iter().filter(|v| Some(v.season) == season).collect();
+        if self.meta.is_none() {
+            return (0..5).map(skeleton_card).collect();
+        }
+        if episodes.is_empty() {
+            return vec![div().text_size(px(14.)).text_color(TEXT3).child("This series lists no episodes.").into_any_element()];
+        }
+        let pixels = (128. * window.scale_factor()) as u32;
+        let fallback = self.meta.as_ref().and_then(|m| m.background.clone());
+        let zone = jiff::tz::TimeZone::system();
+        let today = crate::calendar::today_here();
+        let id = self.preview.id.clone();
+        let show = self.title();
+        episodes
+            .into_iter()
+            .enumerate()
+            .map(|(i, video)| {
+                let (watched, fraction) = {
+                    let store = self.store.read(cx);
+                    (
+                        store.is_episode_watched(&id, video.season, video.episode),
+                        store.episode_progress(&id, video.season, video.episode).map(|p| p.fraction()).filter(|f| *f > 0.01 && *f < 0.9),
+                    )
+                };
+                let aired = Self::aired(&video);
+                let still = video.thumbnail.clone().or(fallback.clone()).and_then(|u| images::get(&u, pixels, cx));
+                let when = video.released.as_deref().and_then(|r| crate::calendar::when(r, &zone)).map(|w| crate::calendar::date_label(w.day, today));
+                let date = match (aired, when) {
+                    (true, Some(d)) => d,
+                    (false, Some(d)) => format!("Comes out {d}"),
+                    (true, None) => String::new(),
+                    (false, None) => "Not out yet".into(),
+                };
+                let title = match &video.title {
+                    Some(t) => format!("{}. {}", video.episode, t),
+                    None => format!("Episode {}", video.episode),
+                };
+                let (season_n, episode_n) = (video.season, video.episode);
+                let (toggle_id, toggle_show) = (id.clone(), show.clone());
+                let choose = video.clone();
+                div()
+                    .id(("episode", i))
+                    .p(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .rounded(px(12.))
+                    .when(aired, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(CHIP))
+                            .on_click(cx.listener(move |this, _, _, cx| this.choose_episode(choose.clone(), cx)))
+                    })
+                    .when(!aired, |d| d.opacity(0.55))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w(px(128.))
+                            .h(px(72.))
+                            .rounded(px(8.))
+                            .bg(PLACEHOLDER_TILE)
+                            .when_some(still, |d, image| d.child(img(ImageSource::Render(image)).size_full().rounded(px(8.)).object_fit(ObjectFit::Cover)))
+                            .when(watched, |d| d.child(div().absolute().inset_0().rounded(px(8.)).bg(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.45 })))
+                            .when_some(fraction, |d, f| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(6.))
+                                        .left(px(8.))
+                                        .right(px(8.))
+                                        .h(px(3.))
+                                        .rounded_full()
+                                        .bg(gpui::Rgba { r: 1., g: 1., b: 1., a: 0.3 })
+                                        .child(div().h_full().w(gpui::relative(f)).rounded_full().bg(ACCENT)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(div().text_size(px(14.)).line_height(px(19.)).font_weight(FontWeight::SEMIBOLD).text_color(if watched { TEXT2 } else { TEXT }).child(title))
+                            .when(!date.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(TEXT3).child(date))),
+                    )
+                    .when(aired, |d| {
+                        d.child(
+                            div()
+                                .id(("episode-watched", i))
+                                .flex_none()
+                                .size(px(30.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .when(watched, |d| d.bg(ACCENT))
+                                .when(!watched, |d| d.border_1().border_color(gpui::Rgba { r: 1., g: 1., b: 1., a: 0.18 }).hover(|s| s.bg(CHIP_HOVER)))
+                                .tooltip(ui::tooltip(if watched { "Watched · click to unmark" } else { "Mark as watched" }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let (id, show) = (toggle_id.clone(), toggle_show.clone());
+                                    this.store.update(cx, |s, cx| s.toggle_episode_watched(&id, season_n, episode_n, &show, cx));
+                                }))
+                                .child(ui::icon("check", 15., if watched { ON_ACCENT } else { TEXT3 })),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect()
     }
 }
 

@@ -1363,6 +1363,22 @@ impl Render for Calendar {
     }
 }
 
+/// "Mar 4, 2024", or "Fri, Jan 9" within the year around today.
+pub fn date_label(day: Day, today: Day) -> String {
+    let (year, month, number) = day.ymd();
+    let month = &MONTHS[(month - 1) as usize][..3];
+    if (day.0 - today.0).abs() < 300 && day >= today {
+        format!("{}, {month} {number}", &WEEKDAY_NAMES[day.weekday() as usize][..3])
+    } else {
+        format!("{month} {number}, {year}")
+    }
+}
+
+/// Today where the viewer is.
+pub fn today_here() -> Day {
+    today(&jiff::tz::TimeZone::system())
+}
+
 /// "9:00 PM".
 fn clock(minute: i64) -> String {
     let (hour, minute) = (minute / 60, minute % 60);

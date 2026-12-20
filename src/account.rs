@@ -532,6 +532,14 @@ impl Account {
         Ok(())
     }
 
+    pub fn delete_watched_episode(&self, profile: i64, id: &str, season: i64, episode: i64) -> Result<()> {
+        let _: Value = self.rpc(
+            "sync_delete_watched_items",
+            json!({ "p_profile_id": profile, "p_keys": [{ "content_id": id, "season": season, "episode": episode }], "p_origin_client_id": self.client_id }),
+        )?;
+        Ok(())
+    }
+
     /// The profile's player settings from Nuvio's settings blob (the desktop copy), as they are stored.
     pub fn player_settings(&self, profile: i64) -> Result<Value> {
         let blob: Value = self.rpc("sync_pull_profile_settings_blob", json!({ "p_profile_id": profile, "p_platform": "desktop" }))?;
