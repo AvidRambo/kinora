@@ -538,6 +538,24 @@ impl Account {
         Ok(first(&blob).map(|row| row["settings_json"]["features"]["player_settings"].clone()).unwrap_or(Value::Null))
     }
 
+    /// Nuvio's calendar: each followed series' episodes around today, as one of the account's devices last fetched
+    /// them; with `since` (an ISO time), only rows written after it.
+    pub fn calendar_series(&self, profile: i64, since: Option<&str>) -> Result<Vec<crate::calendar::RemoteSchedule>> {
+        let mut body = json!({ "p_profile_id": profile });
+        if let Some(since) = since {
+            body["p_since"] = json!(since);
+        }
+        self.rpc("sync_pull_calendar_series", body)
+    }
+
+    /// Series schedules fetched here, into the account's calendar for its other devices (a hundred at a time).
+    pub fn push_calendar_series(&self, profile: i64, series: &[crate::calendar::Schedule]) -> Result<()> {
+        for batch in series.chunks(100) {
+            let _: Value = self.rpc("sync_push_calendar_series", json!({ "p_series": batch, "p_profile_id": profile }))?;
+        }
+        Ok(())
+    }
+
     fn deltas<T: DeserializeOwned>(&self, name: &str, profile: i64, cursor: i64, limit: usize) -> Result<Vec<Delta<T>>> {
         let mut all: Vec<Delta<T>> = Vec::new();
         let mut since = cursor;

@@ -8,6 +8,7 @@
 
 mod account;
 mod addon;
+mod calendar;
 mod details;
 mod discover;
 mod imdb;

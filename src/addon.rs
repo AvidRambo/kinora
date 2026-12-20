@@ -250,6 +250,23 @@ pub struct MetaDetail {
     pub cast: Vec<String>,
     #[serde(default, rename = "trailerStreams")]
     pub trailer_streams: Vec<Trailer>,
+    /// When it came out or comes out: a date, or a moment in time ("2026-12-25T00:00:00.000Z").
+    #[serde(default, deserialize_with = "text")]
+    pub released: Option<String>,
+    /// A series' episodes.
+    #[serde(default, deserialize_with = "videos")]
+    pub videos: Vec<Video>,
+}
+
+/// One of a series' episodes, as a meta lists it.
+#[derive(Clone, Debug)]
+pub struct Video {
+    pub id: String,
+    pub season: i64,
+    pub episode: i64,
+    pub title: Option<String>,
+    pub released: Option<String>,
+    pub thumbnail: Option<String>,
 }
 
 /// A trailer on YouTube, as addons list them.
@@ -334,6 +351,27 @@ fn text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     })
+}
+
+/// A series' episodes, read one by one: addons write them in several ways (`title` or `name`, `episode` or
+/// `number`, `released` or `firstAired`), and one written oddly must not take the whole meta down with it.
+fn videos<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Video>, D::Error> {
+    let Value::Array(items) = Value::deserialize(d)? else { return Ok(Vec::new()) };
+    let text = |v: &Value, k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let number = |v: &Value, k: &str| v[k].as_i64().or_else(|| v[k].as_str().and_then(|s| s.trim().parse().ok()));
+    Ok(items
+        .iter()
+        .filter_map(|v| {
+            Some(Video {
+                id: text(v, "id")?,
+                season: number(v, "season")?,
+                episode: number(v, "episode").or_else(|| number(v, "number"))?,
+                title: text(v, "title").or_else(|| text(v, "name")),
+                released: text(v, "released").or_else(|| text(v, "firstAired")),
+                thumbnail: text(v, "thumbnail"),
+            })
+        })
+        .collect())
 }
 
 /// A list an addon may send as a list of strings, a single string, or with stray values in it.

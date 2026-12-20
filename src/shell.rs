@@ -9,6 +9,7 @@ use crate::{
     FocusSearch, GoBack, GoForward, ToggleMenu,
     addon::MetaPreview,
     details::{Details, DetailsEvent},
+    calendar::{Calendar, CalendarEvent},
     discover::{Discover, DiscoverEvent},
     images,
     player::{Player, PlayerEvent},
@@ -23,6 +24,7 @@ use crate::{
 enum Page {
     Home,
     Library,
+    Calendar,
     Settings,
 }
 
@@ -61,6 +63,7 @@ pub struct Shell {
     /// The place the keyboard has chosen in the open menu.
     menu_index: usize,
     library: Entity<Library>,
+    calendar: Entity<Calendar>,
     sheet: Option<Sheet>,
     _subscriptions: Vec<Subscription>,
 }
@@ -69,6 +72,7 @@ impl Shell {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let discover = cx.new(|cx| Discover::new(store.clone(), window, cx));
         let library = cx.new(|cx| Library::new(store.clone(), cx));
+        let calendar = cx.new(|cx| Calendar::new(store.clone(), cx));
         let subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe_in(&discover, window, |this, _, event, window, cx| match event {
@@ -78,6 +82,10 @@ impl Shell {
             cx.subscribe_in(&library, window, |this, _, event, window, cx| match event {
                 LibraryEvent::Open(preview) => this.open(preview.clone(), window, cx),
                 LibraryEvent::Actions(preview) => this.open_sheet(preview.clone(), false, cx),
+            }),
+            cx.subscribe_in(&calendar, window, |this, _, event, window, cx| match event {
+                CalendarEvent::Open(preview) => this.open(preview.clone(), window, cx),
+                CalendarEvent::Actions(preview) => this.open_sheet(preview.clone(), false, cx),
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -99,6 +107,7 @@ impl Shell {
             menu_open: false,
             menu_index: 0,
             library,
+            calendar,
             sheet: None,
             _subscriptions: subscriptions,
         }
@@ -149,6 +158,9 @@ impl Shell {
             self.page = page;
             self.details = details;
         }
+        if self.page == Page::Calendar && self.details.is_none() {
+            self.calendar.update(cx, |c, cx| c.shown(cx));
+        }
         cx.notify();
     }
 
@@ -196,7 +208,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The keyboard, when no field has it. 1 Home, 2 Library, 3 the newest in Continue Watching, 4 Settings, S to
+    /// The keyboard, when no field has it. 1 Home, 2 Library, 3 the newest in Continue Watching, 4 Calendar, 5 Settings, S to
     /// search; arrows, Enter and Escape move through the screen's posters (or the open menu). Never in the player, where
     /// a stray key must not take the movie away.
     fn key_down(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -232,13 +244,13 @@ impl Shell {
         if self.menu_open {
             match key {
                 "up" => self.menu_index = self.menu_index.saturating_sub(1),
-                "down" => self.menu_index = (self.menu_index + 1).min(3),
+                "down" => self.menu_index = (self.menu_index + 1).min(4),
                 "enter" => {
                     let index = self.menu_index;
                     self.activate_place(index, window, cx);
                 }
                 "escape" => self.menu_open = false,
-                "1" | "2" | "3" | "4" => {
+                "1" | "2" | "3" | "4" | "5" => {
                     let index = key.parse::<usize>().unwrap_or(1) - 1;
                     self.activate_place(index, window, cx);
                 }
@@ -261,7 +273,7 @@ impl Shell {
             if key == "escape" {
                 self.go_back(&GoBack, window, cx);
                 cx.stop_propagation();
-            } else if let "1" | "2" | "3" | "4" | "s" = key {
+            } else if let "1" | "2" | "3" | "4" | "5" | "s" = key {
                 self.shortcut(key, window, cx);
                 cx.stop_propagation();
             }
@@ -275,12 +287,14 @@ impl Shell {
                     used || (key == "escape" && self.discover.update(cx, |d, cx| d.clear_search(window, cx)))
                 }
                 Page::Library => self.library.update(cx, |l, cx| l.navigate(key, cx)),
+                Page::Calendar => self.calendar.update(cx, |c, cx| c.navigate(key, cx)),
                 Page::Settings => false,
             },
-            "1" | "2" | "3" | "4" | "s" => {
+            "1" | "2" | "3" | "4" | "5" | "s" => {
                 self.shortcut(key, window, cx);
                 true
             }
+            "y" => self.page == Page::Calendar && self.calendar.update(cx, |c, cx| c.navigate(key, cx)),
             _ => false,
         };
         if used {
@@ -293,19 +307,21 @@ impl Shell {
             "1" => self.show_page(Page::Home, cx),
             "2" => self.show_page(Page::Library, cx),
             "3" => self.open_latest(window, cx),
-            "4" => self.show_page(Page::Settings, cx),
+            "4" => self.show_page(Page::Calendar, cx),
+            "5" => self.show_page(Page::Settings, cx),
             "s" => self.focus_search(&FocusSearch, window, cx),
             _ => {}
         }
     }
 
-    /// The menu's places, in order: Home, Library, the newest in Continue Watching, Settings.
+    /// The menu's places, in order: Home, Library, the newest in Continue Watching, Calendar, Settings.
     fn activate_place(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_open = false;
         match index {
             0 => self.show_page(Page::Home, cx),
             1 => self.show_page(Page::Library, cx),
             2 => self.open_latest(window, cx),
+            3 => self.show_page(Page::Calendar, cx),
             _ => self.show_page(Page::Settings, cx),
         }
     }
@@ -319,7 +335,8 @@ impl Shell {
             (true, _) => 2,
             (_, Page::Home) => 0,
             (_, Page::Library) => 1,
-            (_, Page::Settings) => 3,
+            (_, Page::Calendar) => 3,
+            (_, Page::Settings) => 4,
         };
         cx.notify();
     }
@@ -578,7 +595,8 @@ impl Shell {
             ("home", "Home".into(), "1", Some(Page::Home)),
             ("library", "Library".into(), "2", Some(Page::Library)),
             ("latest", latest.clone().map(|n| format!("Continue: {n}")).unwrap_or_else(|| "Continue Watching".into()), "3", None),
-            ("settings", "Settings".into(), "4", Some(Page::Settings)),
+            ("calendar", "Calendar".into(), "4", Some(Page::Calendar)),
+            ("settings", "Settings".into(), "5", Some(Page::Settings)),
         ];
         let menu = self.menu_open.then(|| {
             let rows = places.into_iter().enumerate().map(|(index, (id, label, key, page))| {
@@ -640,6 +658,7 @@ impl Shell {
         let here_label: String = match here {
             Some(Page::Home) => "Home".into(),
             Some(Page::Library) => "Library".into(),
+            Some(Page::Calendar) => "Calendar".into(),
             Some(Page::Settings) => "Settings".into(),
             None => self.details.as_ref().map(|d| d.read(cx).title()).unwrap_or_else(|| "Movie".into()),
         };
@@ -857,6 +876,7 @@ impl Render for Shell {
             match self.page {
                 Page::Home => self.discover.clone().into_any_element(),
                 Page::Library => self.library.clone().into_any_element(),
+                Page::Calendar => self.calendar.clone().into_any_element(),
                 Page::Settings => self.settings(cx),
             }
         };

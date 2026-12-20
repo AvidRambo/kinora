@@ -22,9 +22,11 @@ fn main() {
         let prefix = std::env::var("MPV_PREFIX").unwrap_or_else(|_| "/opt/homebrew".into());
         println!("cargo:rerun-if-changed=native/video_view.m");
         println!("cargo:rerun-if-changed=native/app_icon.m");
+        println!("cargo:rerun-if-changed=native/locale.m");
         cc::Build::new()
             .file("native/video_view.m")
             .file("native/app_icon.m")
+            .file("native/locale.m")
             .flag("-fobjc-arc")
             .flag("-Wno-deprecated-declarations")
             .include(format!("{prefix}/include"))

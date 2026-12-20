@@ -1,6 +1,6 @@
 [package]
 name = "kinora"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 publish = false
 
@@ -26,6 +26,8 @@ sha2 = "0.10"
 log = "0.4"
 unicode-segmentation = "1"
 futures = "0.3"
+# Local days and times for the calendar (already in the build through GPUI).
+jiff = "1"
 
 [build-dependencies]
 cc = "1"
