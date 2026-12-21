@@ -21,6 +21,7 @@ static void *gl_proc_address(void *ctx, const char *name) {
 
 @interface NLVideoLayer : CAOpenGLLayer
 @property(nonatomic, assign) mpv_handle *mpv;
+@property(nonatomic, assign) CGLPixelFormatObj pixelFormat;
 @property(nonatomic, assign) mpv_render_context *renderContext;
 @property(nonatomic, assign) CGLContextObj glContext;
 @end
@@ -47,7 +48,7 @@ static void on_mpv_update(void *ctx) {
     return self;
 }
 
-- (CGLPixelFormatObj)copyCGLPixelFormatForDisplayMask:(uint32_t)mask {
+static CGLPixelFormatObj choose_pixel_format(void) {
     CGLPixelFormatAttribute attributes[] = {
         kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
         kCGLPFAAccelerated,
@@ -63,13 +64,27 @@ static void on_mpv_update(void *ctx) {
     return format;
 }
 
-- (CGLContextObj)copyCGLContextForPixelFormat:(CGLPixelFormatObj)format {
-    CGLContextObj context = [super copyCGLContextForPixelFormat:format];
-    if (!context) return context;
+// The GL context and mpv's render context, made with the view, before anything plays: mpv's video output needs the
+// render context the moment a file's video starts, and without one it turns the video off for good (the sound plays
+// on over black). Made when the layer first drew, a file that opened sooner (a trailer, often) had no picture.
+- (void)prepare {
+    CGLPixelFormatObj format = choose_pixel_format();
+    if (!format) return;
+    CGLContextObj context = NULL;
+    if (CGLCreateContext(format, NULL, &context) != kCGLNoError || !context) {
+        CGLReleasePixelFormat(format);
+        return;
+    }
+    self.pixelFormat = format;
+    [self adoptContext:context];
+}
+
+- (void)adoptContext:(CGLContextObj)context {
     GLint swap = 1;
     CGLSetParameter(context, kCGLCPSwapInterval, &swap);
     self.glContext = context;
     if (!self.renderContext && self.mpv) {
+        CGLContextObj previous = CGLGetCurrentContext();
         CGLSetCurrentContext(context);
         mpv_opengl_init_params gl = { .get_proc_address = gl_proc_address, .get_proc_address_ctx = NULL };
         int advanced = 1;
@@ -86,7 +101,20 @@ static void on_mpv_update(void *ctx) {
         } else {
             NSLog(@"Kinora: mpv_render_context_create failed");
         }
+        CGLSetCurrentContext(previous);
     }
+}
+
+- (CGLPixelFormatObj)copyCGLPixelFormatForDisplayMask:(uint32_t)mask {
+    if (self.pixelFormat) return CGLRetainPixelFormat(self.pixelFormat);
+    return choose_pixel_format();
+}
+
+// The context made in prepare (the layer releases its reference in releaseCGLContext); a new one only if that failed.
+- (CGLContextObj)copyCGLContextForPixelFormat:(CGLPixelFormatObj)format {
+    if (self.glContext) return CGLRetainContext(self.glContext);
+    CGLContextObj context = [super copyCGLContextForPixelFormat:format];
+    if (context) [self adoptContext:CGLRetainContext(context)];
     return context;
 }
 
@@ -138,6 +166,15 @@ static void on_mpv_update(void *ctx) {
         mpv_render_context_free(self.renderContext);
         self.renderContext = NULL;
     }
+    if (self.glContext) {
+        CGLSetCurrentContext(NULL);
+        CGLReleaseContext(self.glContext);
+        self.glContext = NULL;
+    }
+    if (self.pixelFormat) {
+        CGLReleasePixelFormat(self.pixelFormat);
+        self.pixelFormat = NULL;
+    }
     self.mpv = NULL;
 }
 
@@ -153,6 +190,7 @@ static void on_mpv_update(void *ctx) {
     if ((self = [super initWithFrame:NSMakeRect(0, 0, 640, 360)])) {
         NLVideoLayer *layer = [NLVideoLayer layer];
         layer.mpv = mpv;
+        [layer prepare];
         self.videoLayer = layer;
         self.wantsLayer = YES;
         self.layer = layer;
