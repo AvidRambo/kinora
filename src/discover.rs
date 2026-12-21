@@ -908,6 +908,16 @@ impl Discover {
             Some("Loading…".into())
         } else if self.items.is_empty() {
             Some(if self.query.is_empty() { "Nothing here.".into() } else { "Nothing found.".into() })
+        } else if self.next_skip.is_none() {
+            // The end of the list, said, so it doesn't look like something broke.
+            let count = self.items.len();
+            Some(if !self.query.is_empty() {
+                format!("That's everything found for “{}”.", self.query)
+            } else {
+                let name = self.current(cx).map(|s| s.catalog.title()).unwrap_or_default();
+                let genre = self.genre.clone().filter(|g| g != "None").map(|g| format!(" · {g}")).unwrap_or_default();
+                if count == 1 { format!("That's the only title in {name}{genre}.") } else { format!("That's all {count} in {name}{genre}.") }
+            })
         } else {
             None
         };
