@@ -12,7 +12,7 @@ use crate::{
     account::LibraryItem,
     addon::{Addon, MetaDetail, MetaPreview, Stream, Subtitle, Trailer, Video},
     images,
-    store::{EpisodeRef, Store, StoreEvent},
+    store::{EpisodeRef, PlayedStream, Store, StoreEvent},
     theme::*,
     ui,
 };
@@ -40,8 +40,9 @@ pub struct PlayRequest {
     pub addon: Option<String>,
 }
 
-/// Which stream to play by itself once the streams arrive: any (the Play button), or, for the next episode, the one
-/// in the same binge group (Stremio's way of saying "the same release, next episode"), else the same addon's first.
+/// Which stream to play by itself once the streams arrive: for the Play button (`any`), the one played last (see
+/// `resume_stream`); for the next episode, the one in the same binge group (Stremio's way of saying "the same release,
+/// next episode"), else the same addon's first. Either way, of the quality chosen.
 #[derive(Clone)]
 struct AutoPick {
     binge_group: Option<String>,
@@ -304,16 +305,17 @@ impl Details {
         let Some(pick) = self.autoplay.clone() else { return };
         let done = !self.waiting_for_prefetch && self.groups.iter().all(|g| !g.loading);
         let found = if pick.any {
-            self.groups.iter().find_map(|g| g.streams.first().map(|s| (s.clone(), g.addon.clone())))
+            // The stream played last is waited for until its addon answers; without one, whatever comes first.
+            let remembered = self.remembered(cx);
+            let waiting = remembered.is_some_and(|r| self.waiting_for_prefetch || self.groups.iter().any(|g| g.addon == r.addon && g.loading));
+            if waiting { None } else { self.resume_stream(cx) }
         } else {
-            let binge = pick.binge_group.as_ref().and_then(|b| {
-                self.groups.iter().find_map(|g| g.streams.iter().find(|s| s.hints.binge_group.as_ref() == Some(b)).map(|s| (s.clone(), g.addon.clone())))
-            });
+            let binge = pick.binge_group.as_ref().and_then(|b| self.find_stream(|s, _| s.hints.binge_group.as_ref() == Some(b)));
             match binge {
                 Some(found) => Some(found),
                 None if done => {
-                    let same = pick.addon.as_ref().and_then(|a| self.groups.iter().find(|g| &g.addon == a)).and_then(|g| g.streams.first().map(|s| (s.clone(), g.addon.clone())));
-                    same.or_else(|| self.groups.iter().find_map(|g| g.streams.first().map(|s| (s.clone(), g.addon.clone()))))
+                    let same = pick.addon.as_ref().and_then(|a| self.find_stream(|_, addon| addon == a));
+                    same.or_else(|| self.find_stream(|_, _| true))
                 }
                 None => None,
             }
@@ -590,6 +592,15 @@ impl Details {
             let item = self.library_item();
             self.store.update(cx, |store, cx| store.toggle_library(item, cx));
         }
+        // Remembered for Resume: under the episode, and under the series for its episodes not played yet.
+        if let Some(addon) = &addon {
+            let mut ids = vec![self.stream_id()];
+            if episode.is_some() {
+                ids.push(self.preview.id.clone());
+            }
+            let played = PlayedStream::of(&stream, addon);
+            self.store.update(cx, |s, _| s.note_played(&ids, played));
+        }
         let title = match &episode {
             Some(v) => match &v.title {
                 Some(t) => format!("{} · S{} E{} · {}", self.title(), v.season, v.episode, t),
@@ -715,8 +726,37 @@ impl Details {
         )
     }
 
-    fn first_stream(&self) -> Option<(Stream, String)> {
-        self.groups.iter().find_map(|g| g.streams.first().map(|s| (s.clone(), g.addon.clone())))
+    /// Whether a stream is of the quality chosen (any, when none is).
+    fn wanted(&self, stream: &Stream) -> bool {
+        self.quality.is_none_or(|q| Quality::of(stream) == Some(q))
+    }
+
+    /// The first stream, in the list's order, of the quality chosen that `matches` (the stream and its addon).
+    fn find_stream(&self, matches: impl Fn(&Stream, &str) -> bool) -> Option<(Stream, String)> {
+        self.groups
+            .iter()
+            .find_map(|g| g.streams.iter().find(|s| self.wanted(s) && matches(s, &g.addon)).map(|s| (s.clone(), g.addon.clone())))
+    }
+
+    /// The stream this movie or episode was played from last; for an episode not played yet, the series' latest.
+    fn remembered(&self, cx: &gpui::App) -> Option<PlayedStream> {
+        let played = &self.store.read(cx).played;
+        played.get(&self.stream_id()).or_else(|| self.episode.as_ref().and_then(|_| played.get(&self.preview.id))).cloned()
+    }
+
+    /// What Play and Resume play: the stream played last, else one of its release (binge group), else its addon's
+    /// first, else the first; always of the quality chosen.
+    fn resume_stream(&self, cx: &gpui::App) -> Option<(Stream, String)> {
+        if let Some(r) = self.remembered(cx) {
+            let found = self
+                .find_stream(|s, a| r.is(s, a))
+                .or_else(|| r.binge_group.as_ref().and_then(|b| self.find_stream(|s, _| s.hints.binge_group.as_ref() == Some(b))))
+                .or_else(|| self.find_stream(|_, a| a == r.addon));
+            if found.is_some() {
+                return found;
+            }
+        }
+        self.find_stream(|_, _| true)
     }
 
     /// A stream as the addon describes it: its name lines in bold (addon, quality), then its details.
@@ -804,7 +844,7 @@ impl Render for Details {
             (None, Some(p)) if p.position > 0 => format!("Resume from {}", clock(p.position / 1000)),
             _ => "Play".into(),
         };
-        let first = self.first_stream();
+        let first = self.resume_stream(cx);
         let title = self.title();
         let kind = self.kind();
         let filters = self.filter_chips(cx);
@@ -927,9 +967,8 @@ impl Render for Details {
                                         d.child(
                                             ui::button("play", play_label.clone(), true).when(first.is_none(), |b| b.opacity(0.5)).on_click(cx.listener(
                                                 move |this, _, _, cx| {
-                                                    if let Some((stream, addon)) = this.first_stream() {
-                                                        this.play(stream, Some(addon), cx);
-                                                    }
+                                                    this.autoplay = Some(AutoPick { binge_group: None, addon: None, any: true });
+                                                    this.try_autoplay(cx);
                                                 },
                                             )),
                                         )

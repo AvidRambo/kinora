@@ -86,6 +86,59 @@ pub enum StoreEvent {
     Changed,
 }
 
+/// The stream a movie or an episode was played from last, so Resume plays the same one. Kept by what the addon says
+/// of it, since its link can change from one ask to the next.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PlayedStream {
+    pub addon: String,
+    #[serde(default)]
+    pub binge_group: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub info_hash: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub details: String,
+    #[serde(default)]
+    pub at: i64,
+}
+
+impl PlayedStream {
+    pub fn of(stream: &crate::addon::Stream, addon: &str) -> Self {
+        PlayedStream {
+            addon: addon.to_string(),
+            binge_group: stream.hints.binge_group.clone(),
+            url: stream.url.clone(),
+            info_hash: stream.info_hash.clone(),
+            filename: stream.hints.filename.clone(),
+            name: stream.name.clone(),
+            details: stream.details(),
+            at: account::now_ms(),
+        }
+    }
+
+    /// Whether `stream`, from `addon`, is the one played.
+    pub fn is(&self, stream: &crate::addon::Stream, addon: &str) -> bool {
+        if addon != self.addon {
+            return false;
+        }
+        if self.url.is_some() && stream.url == self.url {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (&self.info_hash, &stream.info_hash) {
+            return a.eq_ignore_ascii_case(b) && self.filename == stream.hints.filename;
+        }
+        if let (Some(a), Some(b)) = (&self.filename, &stream.hints.filename) {
+            return a == b;
+        }
+        self.name == stream.name && self.details == stream.details()
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
     addons: Vec<AddonRow>,
@@ -105,6 +158,8 @@ struct Saved {
     profiles: Vec<Profile>,
     #[serde(default)]
     episodes_watched: Vec<Watched>,
+    #[serde(default)]
+    played: HashMap<String, PlayedStream>,
 }
 
 pub struct Store {
@@ -122,6 +177,9 @@ pub struct Store {
     /// Names and artwork of what is in progress but not in the library, from the addons.
     pub titles: HashMap<String, (String, Option<String>)>,
     pub player: PlayerPrefs,
+    /// The stream each movie and episode was played from last, by the id its streams are asked by (a series' own id: its
+    /// latest episode's).
+    pub played: HashMap<String, PlayedStream>,
     /// For tonight: the titles picked for the night (src/tonight.rs), and the night they are for.
     pub tonight: Vec<crate::tonight::Pick>,
     pub tonight_night: String,
@@ -197,6 +255,7 @@ impl Store {
             watched: HashMap::new(),
             episodes_watched: HashMap::new(),
             titles: HashMap::new(),
+            played: HashMap::new(),
             player: PlayerPrefs::default(),
             tonight_night: crate::tonight::night(),
             tonight: crate::tonight::load(profile, &crate::tonight::night()),
@@ -267,6 +326,7 @@ impl Store {
         self.progress.clear();
         self.watched.clear();
         self.episodes_watched.clear();
+        self.played.clear();
         self.cursors = (None, None, None);
         self.load_saved();
         self.tonight_night = crate::tonight::night();
@@ -385,6 +445,7 @@ impl Store {
             self.player = player;
         }
         self.phase = Phase::Ready;
+        self.prune_played();
         self.save();
         self.look_up_titles(cx);
         cx.emit(StoreEvent::Changed);
@@ -811,6 +872,33 @@ impl Store {
         crate::tonight::save(self.profile, &self.tonight_night, &self.tonight);
     }
 
+    /// Remembers the stream a movie or an episode is played from (under each of `ids`), for Resume.
+    pub fn note_played(&mut self, ids: &[String], played: PlayedStream) {
+        for id in ids {
+            self.played.insert(id.clone(), played.clone());
+        }
+        self.save();
+    }
+
+    /// Lets go of the streams no longer needed for Resume: a movie's once it is watched or out of Continue Watching,
+    /// an episode's once it is finished, a series' once it has no progress left. One played in the last ten minutes
+    /// stays, as its progress may not be recorded yet.
+    fn prune_played(&mut self) {
+        let recent = account::now_ms() - 10 * 60 * 1000;
+        let (progress, watched) = (&self.progress, &self.watched);
+        self.played.retain(|key, played| {
+            played.at > recent
+                || progress.values().any(|p| {
+                    let unfinished = p.position > 0 && p.fraction() < 0.9;
+                    if p.content_type == "series" {
+                        &p.content_id == key || (unfinished && p.video_id.as_deref() == Some(key.as_str()))
+                    } else {
+                        &p.content_id == key && unfinished && !watched.contains_key(key)
+                    }
+                })
+        });
+    }
+
     pub fn in_library(&self, id: &str) -> bool {
         self.library.contains_key(id)
     }
@@ -841,6 +929,9 @@ impl Store {
             progress_key: Some(key.clone()),
         };
         self.progress.insert(key.clone(), entry.clone());
+        if finished {
+            self.prune_played();
+        }
         let account = self.account.clone();
         let profile = self.profile;
         let mut watched = None;
@@ -895,6 +986,7 @@ impl Store {
             }
         })
         .detach();
+        self.prune_played();
         // An older title moves up into the row in its place, and needs its name and picture.
         self.look_up_titles(cx);
         self.save();
@@ -920,6 +1012,7 @@ impl Store {
             self.watched.insert(id.to_string(), item.clone());
             cx.background_spawn(async move { account.push_watched(profile, &item) }).detach();
         }
+        self.prune_played();
         // Watched leaves Continue Watching, and an older title moves up into its place.
         self.look_up_titles(cx);
         self.save();
@@ -959,6 +1052,7 @@ impl Store {
         self.watched = saved.watched.into_iter().map(|w| (w.content_id.clone(), w)).collect();
         self.cursors = (saved.library_cursor, saved.progress_cursor, saved.watched_cursor);
         self.titles = saved.titles;
+        self.played = saved.played;
         self.player = saved.player;
         self.ratings = saved.ratings;
         self.profiles = saved.profiles;
@@ -983,6 +1077,7 @@ impl Store {
             ratings: self.ratings.clone(),
             profiles: self.profiles.clone(),
             episodes_watched: self.episodes_watched.values().cloned().collect(),
+            played: self.played.clone(),
         };
         let path = saved_path(self.profile);
         let temp = path.with_extension("tmp");
