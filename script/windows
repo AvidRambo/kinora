@@ -62,8 +62,9 @@ mpv's source: https://github.com/mpv-player/mpv · FFmpeg's source: https://ffmp
 NOTICE
   script/licenses "$licenses" x86_64-pc-windows-msvc
   local tarball; tarball=$(mktemp -t kinora-licenses).tar
-  # Without macOS's own metadata (the ._ files its tar adds), which Windows cannot zip.
-  COPYFILE_DISABLE=1 tar --no-mac-metadata -cf "$tarball" -C "$licenses" .
+  # Without macOS's own metadata and attributes: Windows' tar turns them into ._ files, which it cannot zip. The files
+  # by name, so the folder itself (with its attributes) is not an entry.
+  (cd "$licenses" && COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --no-acls -cf "$tarball" *)
   up "$tarball" C:/build/kinora/licenses.tar
   rm -rf "$licenses" "$tarball"
   run package.ps1 "-Version $version"
