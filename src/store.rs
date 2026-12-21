@@ -916,7 +916,12 @@ impl Store {
     pub fn toggle_library(&mut self, item: LibraryItem, cx: &mut Context<Self>) {
         let account = self.account.clone();
         let profile = self.profile;
-        if self.library.remove(&item.content_id).is_some() {
+        if let Some(removed) = self.library.remove(&item.content_id) {
+            // Continue Watching names and pictures it from the library: it keeps what the library had of it.
+            if let Some(name) = removed.name.clone() {
+                self.titles.insert(removed.content_id.clone(), (name, removed.background.clone().or_else(|| removed.poster.clone())));
+            }
+            self.look_up_titles(cx);
             cx.background_spawn(async move { account.delete_library(profile, &item.content_id, &item.content_type) }).detach();
         } else {
             self.library.insert(item.content_id.clone(), item.clone());
