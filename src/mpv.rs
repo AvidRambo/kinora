@@ -238,7 +238,24 @@ impl Drop for Mpv {
             }
             mpv_terminate_destroy(self.handle.as_ptr());
         }
+        give_back_freed_memory();
     }
+}
+
+/// A player gone leaves its buffers freed (up to 190 MB of stream ahead and behind, and its frames), but macOS's
+/// allocator keeps the pages and they go on counting as Kinora's: after a movie it looked 300 MB bigger than it was.
+/// This hands them back. Measured on a session after a movie: 674 MB to 482 MB, with the same live data.
+fn give_back_freed_memory() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: a malloc call that only releases free pages; a null zone means every zone.
+    unsafe {
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
 }
 
 fn cstr(s: &str) -> CString {
