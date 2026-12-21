@@ -27,6 +27,9 @@ resolve() {
 deps_of() { otool -L "$1" | tail -n +2 | awk '{print $1}' | grep -E "^$prefix|^@rpath|^@loader_path|^@executable_path" || true; }
 
 frameworks="$app/Contents/Frameworks"
+# Where each library came from (its Homebrew package), for the licenses below.
+sources=$(mktemp)
+trap 'rm -f "$sources"' EXIT
 # Each library once, under the name it is linked by (libmpv.2.dylib, libavcodec.63.dylib), copied from the file
 # that name leads to.
 queue=("libmpv.2.dylib=$prefix/lib/libmpv.2.dylib")
@@ -34,7 +37,9 @@ while [ ${#queue[@]} -gt 0 ]; do
   item="${queue[0]}"; queue=("${queue[@]:1}")
   name="${item%%=*}"; path="${item#*=}"
   [ -e "$frameworks/$name" ] && continue
-  cp "$(resolve "$path")" "$frameworks/$name"
+  source=$(resolve "$path")
+  cp "$source" "$frameworks/$name"
+  echo "$source" >> "$sources"
   for dep in $(deps_of "$frameworks/$name"); do
     base=$(basename "$dep")
     [ -e "$frameworks/$base" ] || queue+=("$base=$dep")
@@ -60,6 +65,40 @@ install_name_tool -add_rpath "@executable_path/../Frameworks" "$binary" 2>/dev/n
 # The binary links libmpv by its Homebrew name; make sure that name is the one in Frameworks.
 mpv_name=$(otool -L "$binary" | awk '/libmpv/ {print $1}')
 case "$mpv_name" in @rpath/*) ;; *) install_name_tool -change "$mpv_name" "@rpath/libmpv.2.dylib" "$binary" ;; esac
+
+# The licenses: Kinora's (GPL v3 or later, which the app as a whole is under), and each bundled package's own license
+# files, with a notice naming every package, its version, its license and where its source is.
+licenses="$app/Contents/Resources/Licenses"
+mkdir -p "$licenses"
+cp LICENSE "$licenses/Kinora-LICENSE.txt"
+packages=$(sed -nE 's#^.*/Cellar/([^/]+)/([^/]+)/.*#\1 \2#p' "$sources" | sort -u)
+info=$(brew info --json=v2 $(echo "$packages" | awk '{print $1}'))
+notice="$licenses/NOTICE.txt"
+{
+  echo "Kinora $version"
+  echo "Copyright (C) 2026 AvidRambo"
+  echo
+  echo "Kinora is free software: you can redistribute it and/or modify it under the terms of the GNU General Public"
+  echo "License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any"
+  echo "later version. It comes with ABSOLUTELY NO WARRANTY. The license is in Kinora-LICENSE.txt."
+  echo "Its source: https://github.com/AvidRambo/kinora/tree/v$version"
+  echo
+  echo "Kinora contains these open-source packages, built by Homebrew (https://brew.sh) and copied in unchanged."
+  echo "Each one's license files are in the folder of its name; its source is at the address given, and Homebrew's"
+  echo "recipe for building it at https://formulae.brew.sh/formula/<name>. A package whose folder is empty ships no license"
+  echo "file; it is under the standard text of the license named, at https://spdx.org/licenses/<license>.html."
+  echo
+} > "$notice"
+while read -r package installed; do
+  [ -n "$package" ] || continue
+  mkdir -p "$licenses/$package"
+  find "$prefix/Cellar/$package/$installed" -maxdepth 1 -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' -o -iname 'authors*' \) -exec cp {} "$licenses/$package/" \;
+  # The source of the version inside (Homebrew's recipe may have moved on to a newer one since it was installed).
+  line=$(echo "$info" | jq -r --arg p "$package" --arg v "${installed%_*}" \
+    '.formulae[] | select(.name == $p) | .versions.stable as $s | "\(.license // "see its folder") — \(.urls.stable.url | split($s) | join($v))"')
+  echo "$package $installed — $line" >> "$notice"
+done <<< "$packages"
+script/licenses "$licenses" aarch64-apple-darwin
 
 minos=$(otool -l "$frameworks/libmpv.2.dylib" | awk '/minos/ {print $2; exit}')
 cat > "$app/Contents/Info.plist" <<PLIST

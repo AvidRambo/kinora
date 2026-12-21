@@ -1069,8 +1069,38 @@ impl Shell {
                     .child(name)
                     .child(div().text_size(px(13.)).text_color(TEXT3).child(if enabled { "On" } else { "Off" }))
             }))
+            // What the GPL asks an app to show: that it is free software, under which license, without warranty, and
+            // where to read it; and the open-source parts inside, with theirs.
+            .child(section("ABOUT"))
+            .child(div().text_size(px(16.)).text_color(TEXT).child(format!("Kinora {}", env!("CARGO_PKG_VERSION"))))
+            .child(div().max_w(px(560.)).text_size(px(13.)).line_height(px(19.)).text_color(TEXT3).child(
+                "Free software under the GNU General Public License v3 or later, with no warranty. It includes mpv, FFmpeg \
+                 and other open-source software, each under its own license.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(ui::button("about-license", "License", false).on_click(cx.listener(|_, _, _, cx| match licenses_dir() {
+                        Some(dir) => cx.open_with_system(&dir.join("Kinora-LICENSE.txt")),
+                        None => cx.open_url("https://github.com/AvidRambo/kinora/blob/main/LICENSE"),
+                    })))
+                    .child(ui::button("about-notices", "Open-source notices", false).on_click(cx.listener(|_, _, _, cx| match licenses_dir() {
+                        Some(dir) => cx.open_with_system(&dir.join("NOTICE.txt")),
+                        None => cx.open_url("https://github.com/AvidRambo/kinora#credits"),
+                    }))),
+            )
             .into_any_element()
     }
+}
+
+/// The licenses that come with the app: Contents/Resources/Licenses on the Mac (script/bundle), Licenses beside
+/// Kinora.exe on Windows (script/windows). None when run from a build folder, where there are none.
+fn licenses_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let path = if cfg!(target_os = "macos") { dir.parent()?.join("Resources").join("Licenses") } else { dir.join("Licenses") };
+    path.is_dir().then_some(path)
 }
 
 impl Render for Shell {

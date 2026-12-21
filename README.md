@@ -238,3 +238,6 @@ Not yet measured: Nuvio's launch time.
 ## License
 
 GNU General Public License v3.0 or later. See [LICENSE](LICENSE).
+
+The downloads also contain mpv, FFmpeg and other open-source software, each under its own license. Their license texts,
+versions and where their source is come inside the app: Settings → About → Open-source notices.

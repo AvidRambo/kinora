@@ -41,6 +41,30 @@ mpv() { run mpv.ps1 "-Url $MPV_URL"; }
 build() { run build.ps1 ""; }
 
 package() {
+  # The licenses go in the zip beside Kinora.exe: Kinora's, libmpv's (the build used and where its source is), and the
+  # Rust crates compiled in.
+  local licenses; licenses=$(mktemp -d)
+  cp LICENSE "$licenses/Kinora-LICENSE.txt"
+  cat > "$licenses/NOTICE.txt" <<NOTICE
+Kinora $version
+Copyright (C) 2026 AvidRambo
+
+Kinora is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as
+published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It
+comes with ABSOLUTELY NO WARRANTY. The license is in Kinora-LICENSE.txt.
+Its source: https://github.com/AvidRambo/kinora/tree/v$version
+
+libmpv-2.dll is mpv, with FFmpeg and the libraries it uses built in, as built by shinchiro's mpv-winbuild-cmake and
+copied in unchanged. As a whole it is under the GNU General Public License v3 (Kinora-LICENSE.txt).
+The build: $MPV_URL
+Its recipe and every component's source: https://github.com/shinchiro/mpv-winbuild-cmake
+mpv's source: https://github.com/mpv-player/mpv · FFmpeg's source: https://ffmpeg.org/download.html
+NOTICE
+  script/licenses "$licenses" x86_64-pc-windows-msvc
+  local tarball; tarball=$(mktemp -t kinora-licenses).tar
+  tar -cf "$tarball" -C "$licenses" .
+  up "$tarball" C:/build/kinora/licenses.tar
+  rm -rf "$licenses" "$tarball"
   run package.ps1 "-Version $version"
   down "C:/build/kinora/dist/Kinora-$version-windows-x64.zip" "target/Kinora-$version-windows-x64.zip"
   ls -la "target/Kinora-$version-windows-x64.zip"

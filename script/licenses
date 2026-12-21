@@ -1,0 +1,32 @@
+#!/bin/bash
+# The Rust crates compiled into Kinora, for a download's licenses: each crate's license files into <dir>/rust/<crate>,
+# and a list of them (name, version, license) at the end of <dir>/NOTICE.txt. Used by script/bundle (Mac) and
+# script/windows (Windows).
+#
+#   script/licenses <dir> <target triple>
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dir="$1"
+target="$2"
+mkdir -p "$dir/rust"
+{
+  echo
+  echo "Rust crates compiled into Kinora itself. Their license files are in rust/<crate>; a crate published without"
+  echo "them is under the standard text of the license named, at https://spdx.org/licenses/<license>.html."
+  echo
+} >> "$dir/NOTICE.txt"
+cargo metadata --format-version 1 --locked --filter-platform "$target" \
+  | jq -r '.packages[] | select(.source != null) | [.name, .version, (.license // "see its folder"), .manifest_path] | @tsv' \
+  | sort \
+  | while IFS=$'\t' read -r name version license manifest; do
+      crate="$dir/rust/$name-$version"
+      mkdir -p "$crate"
+      # A crate from a repository of several (GPUI's) has its license at the repository's top: up to three folders up.
+      from=$(dirname "$manifest")
+      for _ in 1 2 3 4; do
+        find "$from" -maxdepth 1 -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' \) -exec cp {} "$crate/" \;
+        [ -n "$(ls -A "$crate")" ] && break
+        from=$(dirname "$from")
+      done
+      echo "$name $version — $license" >> "$dir/NOTICE.txt"
+    done
