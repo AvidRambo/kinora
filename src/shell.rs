@@ -1159,7 +1159,24 @@ impl Render for Shell {
                     d.child(div().absolute().bottom(px(24.)).left(px(24.)).right(px(24.)).p(px(16.)).rounded(px(12.)).bg(MENU).text_color(DANGER).text_size(px(14.)).child(format!("The player did not start: {e}")))
                 }).children(shelf)),
         )
-        .when(immersive, |d| d.child(ui::title_bar("title-bar")))
+        .when(immersive, |d| {
+            // A movie's page has no top bar: the window's own strip carries back, beside the window's buttons and on
+            // their line, so it stays in reach however far the page scrolls.
+            d.child(
+                ui::title_bar("title-bar")
+                    .h(px(52.))
+                    .pl(px(if cfg!(target_os = "macos") { 84. } else { 18. }))
+                    .flex()
+                    .items_center()
+                    .child(
+                        ui::round_button("details-back", "back", 36.)
+                            .bg(SCRIM)
+                            .tooltip(ui::tooltip("Back · Esc"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| this.go_back(&GoBack, window, cx))),
+                    ),
+            )
+        })
         .children(review)
         .children(undo)
         .children(sheet)

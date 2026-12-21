@@ -886,7 +886,9 @@ impl Render for Details {
                     .pb(px(40.))
                     .flex()
                     .flex_col()
-                    .child(ui::round_button("back", "back", 44.).bg(SCRIM).on_click(cx.listener(|_, _, _, cx| cx.emit(DetailsEvent::Back))))
+                    // Back is in the window's top strip (src/shell.rs), where it stays while the page scrolls; its
+                    // height is kept here so the title block starts where it did.
+                    .child(div().h(px(44.)))
                     // The title block starts at the same place whatever arrives later, so nothing jumps: what comes
                     // late (the description, the trailers) appears below it.
                     .child(div().h(px(hero_top)))
