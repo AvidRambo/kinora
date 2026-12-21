@@ -54,6 +54,18 @@ unsafe extern "C" {
     fn nl_video_view_shutdown(view: *mut c_void);
     fn nl_hide_cursor_until_mouse_moves();
     fn nl_set_app_icon(bytes: *const c_void, length: std::ffi::c_ulong);
+    fn nl_on_battery() -> std::ffi::c_int;
+}
+
+/// Whether the Mac runs on its battery now (never elsewhere, for now).
+pub fn on_battery() -> bool {
+    #[cfg(target_os = "macos")]
+    // SAFETY: reads the power source; no arguments, nothing kept.
+    unsafe {
+        return nl_on_battery() != 0;
+    }
+    #[allow(unreachable_code)]
+    false
 }
 
 /// The cat in the Dock for a copy run without its app bundle.

@@ -23,17 +23,19 @@ fn main() {
         println!("cargo:rerun-if-changed=native/video_view.m");
         println!("cargo:rerun-if-changed=native/app_icon.m");
         println!("cargo:rerun-if-changed=native/locale.m");
+        println!("cargo:rerun-if-changed=native/power.m");
         cc::Build::new()
             .file("native/video_view.m")
             .file("native/app_icon.m")
             .file("native/locale.m")
+            .file("native/power.m")
             .flag("-fobjc-arc")
             .flag("-Wno-deprecated-declarations")
             .include(format!("{prefix}/include"))
             .compile("video_view");
         println!("cargo:rustc-link-search=native={prefix}/lib");
         println!("cargo:rustc-link-lib=dylib=mpv");
-        for framework in ["Cocoa", "QuartzCore", "OpenGL"] {
+        for framework in ["Cocoa", "QuartzCore", "OpenGL", "IOKit"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     } else if target == "windows" {

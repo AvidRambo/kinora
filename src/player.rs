@@ -189,6 +189,11 @@ pub fn start(request: &PlayRequest, prefs: &PlayerPrefs, wid: Option<String>) ->
         ("sub-auto", "fuzzy"),
         ("slang", "en,eng,es,spa"),
     ];
+    // On battery, mpv's lighter scaling: the same picture to the eye at a sofa's distance, a fraction of the GPU's work
+    // per frame (most of all for 4K made smaller to fit a window).
+    if mpv::on_battery() {
+        options.push(("profile", "fast"));
+    }
     if !header_fields.is_empty() {
         options.push(("http-header-fields", &header_fields));
     }
@@ -311,10 +316,25 @@ impl Player {
 
     fn drain(&mut self, cx: &mut Context<Self>) {
         let mut tracks_changed = false;
+        // Drawn again only when something shown changed: the position comes with every frame, and redrawing the
+        // whole player for it (controls hidden, nothing to see) was work for nothing, beside the video's own.
+        let mut redraw = false;
         while let Some(event) = self.mpv.next_event() {
+            if let Event::Property(name, Value::Double(v)) = &event
+                && name == "time-pos"
+            {
+                let (old, new) = (self.position, *v);
+                let offered = |p: f64| self.duration > 0. && p >= self.duration - NEXT_OFFER;
+                // The bar and the clock a few times a second while they show; the next episode's offer when it comes.
+                if (self.controls_shown() && (old * 4.).floor() != (new * 4.).floor()) || offered(old) != offered(new) {
+                    redraw = true;
+                }
+                self.position = new;
+                continue;
+            }
+            redraw = true;
             match event {
                 Event::Property(name, value) => match (name.as_str(), value) {
-                    ("time-pos", Value::Double(v)) => self.position = v,
                     ("duration", Value::Double(v)) => self.duration = v,
                     ("pause", Value::Flag(v)) => {
                         self.paused = v;
@@ -336,6 +356,7 @@ impl Player {
                 Event::FileLoaded => {
                     self.loaded = true;
                     self.buffering = false;
+                    self.log_stats();
                 }
                 Event::EndFile { error, eof } => {
                     if let Some(error) = error {
@@ -369,7 +390,9 @@ impl Player {
         if !self.paused && self.saved_at.elapsed() > Duration::from_secs(15) {
             self.save(cx);
         }
-        cx.notify();
+        if redraw || tracks_changed {
+            cx.notify();
+        }
     }
 
     fn read_tracks(&mut self) {
@@ -584,6 +607,31 @@ impl Player {
             self.seek_to(fraction);
             cx.notify();
         }
+    }
+
+    /// What the player is doing, to the log as a stream starts: the codec, whether the hardware decodes it, the
+    /// picture's size and how it is scaled.
+    fn log_stats(&self) {
+        if !self.loaded || self.paused {
+            return;
+        }
+        let get = |name: &str| self.mpv.get(name).unwrap_or_else(|| "-".into());
+        log::info!(
+            "player: {} {} {}x{} → hwdec {} ({}) · scale {} · fps {} / display {} · dropped {} vo, {} decoder · ahead {}s, {} MB",
+            get("video-codec"),
+            get("video-params/pixelformat"),
+            get("video-params/w"),
+            get("video-params/h"),
+            get("hwdec-current"),
+            get("hwdec"),
+            get("scale"),
+            get("estimated-vf-fps"),
+            get("display-fps"),
+            get("frame-drop-count"),
+            get("decoder-frame-drop-count"),
+            get("demuxer-cache-duration"),
+            self.mpv.get("demuxer-cache-state/fw-bytes").and_then(|b| b.parse::<f64>().ok()).map(|b| format!("{:.0}", b / 1e6)).unwrap_or_else(|| "-".into()),
+        );
     }
 
     fn seek_to(&mut self, fraction: f32) {
