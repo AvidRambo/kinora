@@ -92,8 +92,8 @@ Speed is the feature. Every decision here is checked against it:
   - speed, picture fit (fit / fill / stretch), subtitle size and timing, audio timing
   - a volume slider and fullscreen
   - progress saved to your account as you watch
-- **Trailers** from YouTube, played in the same player through yt-dlp. In For tonight's review they play beside the deck,
-  their streams found ahead for the cards around the one in front, so each starts in under a second.
+- **Trailers** from YouTube, played in the same player through yt-dlp. In For tonight's review they play beside the deck
+  and start in under a second.
 - **IMDb ratings and vote counts everywhere** (posters, Continue Watching, Library, a movie's page), e.g. "7.9 · 46k".
   They come from IMDb's own daily file, which Kinora fetches once a day (about 9 MB, 1.75 million titles) and searches on
   disk: no lookups while you scroll, and next to no memory. Posters that already have ratings drawn on them get no
@@ -221,15 +221,10 @@ Monitor's Energy tab shows; Nuvio's includes the WebKit processes that draw its 
 | Memory, playing | 1,825 MB | 846 MB | **430 MB** |
 | Energy Impact, idle | 1.1, with spikes to 13 | 0.0 | not measured |
 
-Kinora decodes in hardware (VideoToolbox, handed to the GPU without a copy). Since 0.5.2 it also stops redrawing its
-player screen while the controls are hidden, scales with mpv's lighter filters on battery, and hands back the
-player's memory when it closes. The 0.5.2 run began 30 s after launch, so its samples include the start of playback
-(the seek to where it was left, the first buffering), where the peaks are; the 0.5.0 copy had been open for hours,
-with more posters held, which is part of the difference in memory.
+The 0.5.2 run began 30 s after launch, so its samples include the start of playback, where the peaks are; the 0.5.0
+copy had been open for hours, which is part of the difference in memory.
 
-Not yet measured: Nuvio's launch time. Kinora also peaks at about 520 MB for a moment at launch, while posters and backdrops are decoded in parallel; making that
-peak smaller is on the list, along with a slimmer mpv built for playback only (most of the 63 MB is encoders mpv
-never uses here).
+Not yet measured: Nuvio's launch time.
 
 ## Credits
 
