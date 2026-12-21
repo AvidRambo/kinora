@@ -8,6 +8,11 @@ publish = false
 name = "kinora"
 path = "src/main.rs"
 
+# Signs a release's update.json (script/release).
+[[bin]]
+name = "kinora-sign"
+path = "src/bin/kinora-sign.rs"
+
 [dependencies]
 anyhow = "1"
 # GPUI from git, pinned to one commit: zed-industries/gpui b0c463b with one change (AvidRambo/gpui, branch kinora):
@@ -24,6 +29,8 @@ ureq = { version = "3", default-features = false, features = ["native-tls-no-def
 dirs = "7"
 flate2 = "1"
 sha2 = "0.10"
+# Checks that an update is signed by Kinora's key (src/update.rs).
+ed25519-dalek = "2"
 log = "0.4"
 unicode-segmentation = "1"
 futures = "0.3"

@@ -9,6 +9,13 @@ tag="v$version"
 git fetch -q origin
 [ "$(git rev-parse HEAD)" = "$(git rev-parse @{u})" ] || { echo "Push first." >&2; exit 1; }
 [ -f backend.env ] || { echo "No backend.env: run script/backend-from-nuvio." >&2; exit 1; }
+# The key updates are signed with (src/update.rs, src/bin/kinora-sign.rs), kept out of the repository. Without it,
+# no copy of Kinora would take this release as an update.
+key="${KINORA_UPDATE_KEY:-$HOME/.config/kinora/update.key}"
+[ -f "$key" ] || { echo "No update signing key at $key." >&2; exit 1; }
+cargo build --release --quiet --bin kinora-sign
+public=$(target/release/kinora-sign public "$key")
+grep -q "\"$public\"" src/update.rs || { echo "$key is not the key src/update.rs checks updates with." >&2; exit 1; }
 
 script/bundle
 minos=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" target/Kinora.app/Contents/Info.plist)
@@ -16,6 +23,10 @@ dmg="target/Kinora-$version.dmg"
 script/dmg target/Kinora.app "$dmg"
 (cd target && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
 assets=("$dmg" "$dmg.sha256")
+# The app as Kinora downloads it to update itself.
+mac_zip="target/Kinora-$version-mac.zip"
+rm -f "$mac_zip"
+ditto -c -k --keepParent target/Kinora.app "$mac_zip"
 
 # WINDOWS=1: Windows too, built on the Windows build machine (script/windows).
 windows_notes=""
@@ -26,6 +37,20 @@ if [ "${WINDOWS:-0}" = "1" ]; then
   assets+=("$zip" "$zip.sha256")
   windows_notes="yes"
 fi
+
+# What Kinora reads to update itself (src/update.rs): this version and its downloads, signed with the key above.
+entry() {
+  printf '{"url": "https://github.com/AvidRambo/kinora/releases/download/%s/%s", "sha256": "%s", "size": %s}' \
+    "$tag" "$(basename "$1")" "$(shasum -a 256 "$1" | cut -d' ' -f1)" "$(stat -f%z "$1")"
+}
+feed=target/update.json
+{
+  printf '{\n  "version": "%s",\n  "mac": %s' "$version" "$(entry "$mac_zip")"
+  if [ -n "$windows_notes" ]; then printf ',\n  "windows": %s' "$(entry "$zip")"; fi
+  printf '\n}\n'
+} > "$feed"
+target/release/kinora-sign sign "$key" "$feed" > "$feed.sig"
+assets+=("$mac_zip" "$feed" "$feed.sig")
 
 # The notes go through a file: written inline, a bracket in them would end the shell's own.
 notes=$(mktemp)

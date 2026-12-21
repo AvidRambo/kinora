@@ -86,6 +86,7 @@ impl Shell {
         let calendar = cx.new(|cx| Calendar::new(store.clone(), cx));
         let tonight = cx.new(|cx| TonightPage::new(store.clone(), cx));
         let shelf = cx.new(|cx| Shelf::new(store.clone(), cx));
+        cx.observe(&crate::update::updater(cx), |_, _, cx| cx.notify()).detach();
         let on_tonight = |this: &mut Shell, event: &TonightEvent, window: &mut Window, cx: &mut Context<Shell>| match event {
             TonightEvent::Open(preview) => this.open(preview.clone(), window, cx),
             TonightEvent::Actions(preview) => this.open_sheet(preview.clone(), false, cx),
@@ -951,6 +952,12 @@ impl Shell {
             )
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .children(self.update_pill(cx))
+                    .child(
+                div()
                     .id("nav-profile")
                     .size(px(32.))
                     .rounded_full()
@@ -965,6 +972,7 @@ impl Shell {
                     .on_mouse_down(MouseButton::Left, stop)
                     .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Settings, cx)))
                     .child(initial),
+                    ),
             )
             // The app's name and its places, centered on the window itself: the sides differ in width (the window's
             // buttons, Search, the profile), so centering between them would lean right.
@@ -1084,6 +1092,7 @@ impl Shell {
             // where to read it; and the open-source parts inside, with theirs.
             .child(section("ABOUT"))
             .child(div().text_size(px(16.)).text_color(TEXT).child(format!("Kinora {}", env!("CARGO_PKG_VERSION"))))
+            .child(self.update_row(cx))
             .child(div().max_w(px(560.)).text_size(px(13.)).line_height(px(19.)).text_color(TEXT3).child(
                 "Free software under the GNU General Public License v3 or later, with no warranty. It includes mpv, FFmpeg \
                  and other open-source software, each under its own license.",
@@ -1102,6 +1111,90 @@ impl Shell {
                     }))),
             )
             .into_any_element()
+    }
+}
+
+impl Shell {
+    /// Settings' line about updates: where the update stands, and what can be done about it.
+    fn update_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::update::State;
+        let updater = crate::update::updater(cx);
+        let (state, progress) = {
+            let u = updater.read(cx);
+            (u.state.clone(), u.progress())
+        };
+        let note = |text: String, color| div().text_size(px(13.)).text_color(color).child(text);
+        let check = |label: &'static str| {
+            let updater = updater.clone();
+            ui::button("update-check", label, false).on_click(move |_, _, cx| updater.update(cx, |u, cx| u.check(cx)))
+        };
+        let row = div().flex().flex_wrap().items_center().gap(px(10.));
+        match state {
+            State::Idle => row.child(check("Check for updates")),
+            State::Checking => row.child(note("Checking for updates…".into(), TEXT3)),
+            State::UpToDate => row.child(note("Up to date.".into(), TEXT3)).child(check("Check again")),
+            State::Downloading { version } => row.child(note(format!("Downloading Kinora {version}… {}%", (progress * 100.).round() as u32), TEXT3)),
+            State::Ready { version } => {
+                let restart = updater.clone();
+                row.child(note(format!("Kinora {version} is ready."), TEXT))
+                    .child(ui::button("update-restart", "Restart to update", true).on_click(move |_, _, cx| restart.update(cx, |u, cx| u.restart(cx))))
+                    .child(ui::button("update-notes", "What's new", false).on_click(move |_, _, cx| cx.open_url(&crate::update::notes_url(&version))))
+            }
+            State::Failed(error) => row.child(div().max_w(px(520.)).child(note(format!("Couldn't update: {error}"), DANGER))).child(check("Try again")),
+            State::Unsupported(why) => row.child(note(why, TEXT3)),
+        }
+        .into_any_element()
+    }
+
+    /// In the top bar: Restart to update once an update is ready, and for a while after one, what it brought.
+    fn update_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::update::State;
+        let updater = crate::update::updater(cx);
+        let (state, updated_from) = {
+            let u = updater.read(cx);
+            (u.state.clone(), u.updated_from.clone())
+        };
+        let pill = |id: &'static str| {
+            div()
+                .id(id)
+                .h(px(32.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .rounded_full()
+                .cursor_pointer()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        if let State::Ready { version } = state {
+            return Some(
+                pill("nav-update")
+                    .bg(ACCENT)
+                    .text_color(ON_ACCENT)
+                    .hover(|s| s.opacity(0.9))
+                    .tooltip(ui::tooltip(format!("Kinora {version} is ready")))
+                    .on_click(move |_, _, cx| updater.update(cx, |u, cx| u.restart(cx)))
+                    .child(ui::icon("download", 15., ON_ACCENT))
+                    .child("Restart to update")
+                    .into_any_element(),
+            );
+        }
+        updated_from.map(|_| {
+            pill("nav-updated")
+                .bg(CHIP)
+                .text_color(TEXT)
+                .hover(|s| s.bg(CHIP_HOVER))
+                .tooltip(ui::tooltip("See what's new"))
+                .on_click(move |_, _, cx| {
+                    cx.open_url(&crate::update::notes_url(crate::update::current()));
+                    updater.update(cx, |u, cx| u.dismiss_updated(cx));
+                })
+                .child(ui::icon("check", 15., TEXT))
+                .child(format!("Updated to Kinora {}", crate::update::current()))
+                .into_any_element()
+        })
     }
 }
 

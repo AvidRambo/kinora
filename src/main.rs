@@ -25,6 +25,7 @@ mod signin;
 mod store;
 mod theme;
 mod tonight;
+mod update;
 mod ui;
 mod video_host;
 mod ytdlp;
@@ -53,6 +54,7 @@ fn main() {
     let _ = log::set_logger(&Stderr).map(|_| log::set_max_level(log::LevelFilter::Info));
     application().with_assets(ui::Assets).with_quit_mode(QuitMode::LastWindowClosed).run(|cx: &mut App| {
         images::init(cx);
+        update::init(cx);
         // Started bare (cargo run), the process has no bundle to take its icon from.
         if cfg!(debug_assertions) {
             mpv::set_app_icon(include_bytes!("../assets/mac/kinora-icon-256.png"));

@@ -143,6 +143,13 @@ the folder (64-bit Windows 10 or later). Windows SmartScreen may say it protecte
 yet: click **More info**, then **Run anyway**. The video plays inside Kinora's window, under Kinora's own controls, as on
 the Mac.
 
+### Updates
+
+From 0.5.4 on, Kinora updates itself. It looks for a new release every few hours, downloads it in the background, and
+installs it only after checking it was signed with Kinora's release key. **Restart to update** shows at the top of the
+window when it's ready; quitting installs it too, for the next time Kinora opens. **Settings → About** says where it
+stands. On the Mac, Kinora has to be in a folder it can write to, such as Applications.
+
 Trailers need yt-dlp: the first trailer you play downloads the official build from yt-dlp's releases, checks it
 against the checksum published alongside it, and keeps it up to date.
 
