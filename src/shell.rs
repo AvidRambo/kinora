@@ -364,6 +364,12 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        // Escape folds tonight's shelf first when it is unfolded: it is on top of everything else on the screen.
+        if key == "escape" && self.shelf_shown() && self.shelf.read(cx).is_open() {
+            self.shelf.update(cx, |s, cx| s.close(cx));
+            cx.stop_propagation();
+            return;
+        }
         if !self.focus.is_focused(window) {
             // A field has the keyboard (the search box, a picker's filter): its keys are its own. Only down from the
             // search box leaves it, for the posters.
@@ -407,6 +413,11 @@ impl Shell {
         if used {
             cx.stop_propagation();
         }
+    }
+
+    /// Whether tonight's shelf is on screen: over the posters it gathers from and over a movie's page.
+    fn shelf_shown(&self) -> bool {
+        !self.review_open && (self.details.is_some() || matches!(self.page, Page::Home | Page::Library))
     }
 
     fn shortcut(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1166,7 +1177,8 @@ impl Render for Shell {
         };
         // The shelf of tonight's picks, at the bottom in the middle: over the posters it gathers from and over a movie's
         // page (where the moon picks it); not over the Calendar (its months fill the window), Settings or the review.
-        let shelf = (!self.review_open && (self.details.is_some() || matches!(self.page, Page::Home | Page::Library)))
+        let shelf = self
+            .shelf_shown()
             .then(|| div().absolute().bottom(px(22.)).left_0().right_0().flex().justify_center().child(self.shelf.clone()));
         let review = self.review_open.then(|| self.review_view(cx));
         // The shelf says it itself when it shows; elsewhere (the review, the last pick gone) a notice of its own.

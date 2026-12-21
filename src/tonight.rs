@@ -332,6 +332,19 @@ impl Shelf {
         Shelf { store, open: false, hovered: false, unfold: Ease::default(), _close: None, _subscription: subscription }
     }
 
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Folds it now (Escape). The pointer, if still on it, unfolds it again only once it leaves and comes back.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self._close = None;
+        if self.open {
+            self.open = false;
+            cx.notify();
+        }
+    }
+
     /// Opens at once; folds a moment after the pointer leaves, so a slip past its edge does not fold it away.
     fn hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
         self.hovered = hovered;
