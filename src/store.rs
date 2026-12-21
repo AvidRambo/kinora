@@ -134,6 +134,8 @@ pub struct Store {
     imdb: Option<crate::imdb::Ratings>,
     imdb_seen: std::cell::RefCell<HashMap<String, Option<crate::imdb::Rating>>>,
     looking_up: bool,
+    /// Asked to look up while a lookup ran: once it ends, it looks again for what is still missing.
+    look_again: bool,
     /// Titles' details and streams, fetched ahead (a poster the pointer or the keyboard rests on) or when opened, so
     /// opening one shows what it has at once. Details are kept; streams for ten minutes.
     metas: HashMap<String, crate::addon::MetaDetail>,
@@ -204,6 +206,7 @@ impl Store {
             imdb: crate::imdb::Ratings::open(),
             imdb_seen: std::cell::RefCell::new(HashMap::new()),
             looking_up: false,
+            look_again: false,
             metas: HashMap::new(),
             metas_asked: std::collections::HashSet::new(),
             streams: HashMap::new(),
@@ -390,7 +393,11 @@ impl Store {
     /// Continue Watching shows names and pictures; an entry whose movie is not in the library has neither, so
     /// they are asked of the addons that describe movies.
     pub fn look_up_titles(&mut self, cx: &mut Context<Self>) {
-        if self.looking_up || self.addons.is_empty() {
+        if self.looking_up {
+            self.look_again = true;
+            return;
+        }
+        if self.addons.is_empty() {
             return;
         }
         let missing: Vec<(String, String)> = self
@@ -431,6 +438,9 @@ impl Store {
                     store.titles.insert(id, title);
                 }
                 store.save();
+                if std::mem::take(&mut store.look_again) {
+                    store.look_up_titles(cx);
+                }
                 cx.emit(StoreEvent::Changed);
                 cx.notify();
             });
@@ -885,6 +895,8 @@ impl Store {
             }
         })
         .detach();
+        // An older title moves up into the row in its place, and needs its name and picture.
+        self.look_up_titles(cx);
         self.save();
         cx.emit(StoreEvent::Changed);
         cx.notify();
@@ -908,6 +920,8 @@ impl Store {
             self.watched.insert(id.to_string(), item.clone());
             cx.background_spawn(async move { account.push_watched(profile, &item) }).detach();
         }
+        // Watched leaves Continue Watching, and an older title moves up into its place.
+        self.look_up_titles(cx);
         self.save();
         cx.emit(StoreEvent::Changed);
         cx.notify();
