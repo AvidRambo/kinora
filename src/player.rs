@@ -954,21 +954,41 @@ impl Render for Player {
             }));
 
         let fullscreen = window.is_fullscreen();
+        // One row, on the line the window's buttons sit on (as the app's own top bar): back and the title just after
+        // the buttons, the rest of the row the window's title bar (drag to move, double-click to zoom). Fullscreen has
+        // no buttons, so the row starts at the edge.
+        let beside_buttons = cfg!(target_os = "macos") && !fullscreen;
         let top = div()
             .absolute()
             .top_0()
             .left_0()
             .right_0()
-            .h(px(140.))
-            .px(px(BAR_PAD - 8.))
-            // Below the window's buttons, which sit in this corner unless the window is fullscreen.
-            .pt(px(if fullscreen { 24. } else { 48. }))
-            .flex()
-            .items_start()
-            .gap(px(12.))
+            .h(px(120.))
             .bg(linear_gradient(180., linear_color_stop(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.7 }, 0.), linear_color_stop(gpui::transparent_black(), 1.)))
-            .child(ui::round_button("player-back", "back", 44.).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))
-            .child(div().pt(px(10.)).text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).child(self.request.title.clone()));
+            .child(
+                div()
+                    .id("player-title-bar")
+                    .h(px(52.))
+                    .pl(px(if beside_buttons { 84. } else { BAR_PAD - 8. }))
+                    .pr(px(BAR_PAD))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        if event.click_count == 2 {
+                            window.titlebar_double_click();
+                        } else {
+                            window.start_window_move();
+                        }
+                    })
+                    .child(
+                        ui::round_button("player-back", "back", 36.)
+                            .on_mouse_down(MouseButton::Left, ui::stop)
+                            .on_click(cx.listener(|this, _, _, cx| this.leave(cx))),
+                    )
+                    .child(div().min_w_0().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT).child(self.request.title.clone())),
+            );
 
         let bar = div()
             .id("seek")
