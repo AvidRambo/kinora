@@ -214,16 +214,18 @@ which is what Activity Monitor's Memory column shows.
 on battery), release builds, one app at a time, 60 s of `top` samples each. Energy Impact is the figure Activity
 Monitor's Energy tab shows; Nuvio's includes the WebKit processes that draw its player's controls.
 
-| | Nuvio Desktop 1.1.44 | Kinora 0.5.0 |
-| --- | --- | --- |
-| Energy Impact, playing | **50.2** | **24.8** |
-| CPU, playing | 50% | 25% |
-| Memory, playing | 1,825 MB | 846 MB |
-| Energy Impact, idle | 1.1, with spikes to 13 | 0.0 |
+| | Nuvio Desktop 1.1.44 | Kinora 0.5.0 | Kinora 0.5.2 |
+| --- | --- | --- | --- |
+| Energy Impact, playing | **50.2** | 24.8 | **21.7** |
+| CPU, playing | 50% | 25% | 22% |
+| Memory, playing | 1,825 MB | 846 MB | **430 MB** |
+| Energy Impact, idle | 1.1, with spikes to 13 | 0.0 | not measured |
 
 Kinora decodes in hardware (VideoToolbox, handed to the GPU without a copy). Since 0.5.2 it also stops redrawing its
 player screen while the controls are hidden, scales with mpv's lighter filters on battery, and hands back the
-player's memory when it closes; on a development build of the same stream that took playing from 27.9 to 19.9.
+player's memory when it closes. The 0.5.2 run began 30 s after launch, so its samples include the start of playback
+(the seek to where it was left, the first buffering), where the peaks are; the 0.5.0 copy had been open for hours,
+with more posters held, which is part of the difference in memory.
 
 Not yet measured: Nuvio's launch time. Kinora also peaks at about 520 MB for a moment at launch, while posters and backdrops are decoded in parallel; making that
 peak smaller is on the list, along with a slimmer mpv built for playback only (most of the 63 MB is encoders mpv
