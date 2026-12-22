@@ -3,6 +3,8 @@ name = "kinora"
 version = "0.5.4"
 edition = "2024"
 publish = false
+# cargo run starts the app, not the release signing tool beside it.
+default-run = "kinora"
 
 [[bin]]
 name = "kinora"
