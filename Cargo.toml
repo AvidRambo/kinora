@@ -1,6 +1,6 @@
 [package]
 name = "kinora"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2024"
 publish = false
 # cargo run starts the app, not the release signing tool beside it.
