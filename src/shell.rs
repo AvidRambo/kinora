@@ -382,7 +382,11 @@ impl Shell {
         }
         if self.details.is_some() {
             if key == "escape" {
-                self.go_back(&GoBack, window, cx);
+                // An open menu on the page closes first.
+                let closed = self.details.clone().is_some_and(|d| d.update(cx, |d, cx| d.close_menu(cx)));
+                if !closed {
+                    self.go_back(&GoBack, window, cx);
+                }
                 cx.stop_propagation();
             } else if let "1" | "2" | "3" | "4" | "5" | "6" | "s" = key {
                 self.shortcut(key, window, cx);

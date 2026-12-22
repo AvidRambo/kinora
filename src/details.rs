@@ -73,6 +73,8 @@ pub struct Details {
     generation: u64,
     trailer_note: Option<String>,
     quality_menu: bool,
+    /// The grid of every season, open (a series with many).
+    season_menu: bool,
     /// Opened with "Start from beginning": Play starts at 0 whatever the saved progress.
     pub start_over: bool,
     /// The streams are being fetched ahead already: they are taken from the store when they arrive.
@@ -154,6 +156,7 @@ impl Details {
                 generation: 0,
                 trailer_note: None,
                 quality_menu: false,
+                season_menu: false,
                 start_over: false,
                 waiting_for_prefetch: false,
                 season: None,
@@ -1100,14 +1103,25 @@ impl Render for Details {
     }
 }
 
+/// Up to this many seasons show as a row of chips; more get one chip and a grid.
+const SEASON_CHIPS_MAX: usize = 8;
+
+fn season_label(season: i64) -> String {
+    if season == 0 { "Specials".to_string() } else { format!("Season {season}") }
+}
+
 fn kind_is_series(kind: &str) -> bool {
     kind == "series"
 }
 
 impl Details {
     fn season_chips(&self, cx: &mut Context<Self>) -> AnyElement {
+        let seasons = self.seasons();
+        if seasons.len() > SEASON_CHIPS_MAX {
+            return self.season_picker(seasons, cx);
+        }
         let chosen = self.season;
-        let chips = self.seasons().into_iter().map(|season| {
+        let chips = seasons.into_iter().map(|season| {
             let on = chosen == Some(season);
             div()
                 .id(("season", season as u64))
@@ -1121,13 +1135,153 @@ impl Details {
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(on, |d| d.bg(ACCENT).text_color(ON_ACCENT))
                 .when(!on, |d| d.bg(CHIP).text_color(TEXT).hover(|s| s.bg(CHIP_HOVER)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.season = Some(season);
-                    cx.notify();
-                }))
-                .child(if season == 0 { "Specials".to_string() } else { format!("Season {season}") })
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_season(season, cx)))
+                .child(season_label(season))
         });
         div().flex().flex_wrap().gap(px(6.)).children(chips.collect::<Vec<_>>()).into_any_element()
+    }
+
+    fn choose_season(&mut self, season: i64, cx: &mut Context<Self>) {
+        self.season = Some(season);
+        self.season_menu = false;
+        cx.notify();
+    }
+
+    /// Closes the grid of seasons when it is open (Escape). True when it was.
+    pub fn close_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = std::mem::take(&mut self.season_menu);
+        if open {
+            cx.notify();
+        }
+        open
+    }
+
+    /// A series with many seasons: the season shown in one chip, the ones before and after a click away on either
+    /// side, and every season in a grid under the chip (seasons watched to the end dimmed, with a check).
+    fn season_picker(&self, seasons: Vec<i64>, cx: &mut Context<Self>) -> AnyElement {
+        let chosen = self.season.or_else(|| seasons.first().copied());
+        let at = chosen.and_then(|c| seasons.iter().position(|s| *s == c)).unwrap_or(0);
+        let before = at.checked_sub(1).and_then(|i| seasons.get(i).copied());
+        let after = seasons.get(at + 1).copied();
+        let open = self.season_menu;
+
+        let watched: std::collections::HashSet<i64> = {
+            let store = self.store.read(cx);
+            let mut by_season: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
+            for v in self.episodes() {
+                let done = store.is_episode_watched(&self.preview.id, v.season, v.episode);
+                let all = by_season.entry(v.season).or_insert(true);
+                *all = *all && done;
+            }
+            by_season.into_iter().filter(|(_, all)| *all).map(|(s, _)| s).collect()
+        };
+
+        let menu = open.then(|| {
+            let tile = |season: i64, wide: bool, cx: &mut Context<Self>| {
+                let on = chosen == Some(season);
+                let done = watched.contains(&season);
+                div()
+                    .id(("season-tile", season as u64))
+                    .relative()
+                    .h(px(40.))
+                    .when(wide, |d| d.w_full())
+                    .when(!wide, |d| d.w(px(44.)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(on, |d| d.bg(ACCENT).text_color(ON_ACCENT))
+                    .when(!on, |d| d.bg(CHIP).text_color(if done { TEXT3 } else { TEXT }).hover(|s| s.bg(MENU_HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose_season(season, cx)))
+                    .child(if season == 0 { "Specials".to_string() } else { season.to_string() })
+                    .when(done && !on, |d| d.child(div().absolute().top(px(3.)).right(px(3.)).child(ui::icon("check", 10., TEXT3))))
+            };
+            let tiles: Vec<AnyElement> = seasons.iter().filter(|s| **s != 0).map(|&s| tile(s, false, cx).into_any_element()).collect();
+            let specials = seasons.contains(&0).then(|| tile(0, true, cx).mt(px(6.)).into_any_element());
+            gpui::deferred(
+                gpui::anchored().snap_to_window_with_margin(px(12.)).child(
+                    div().mt(px(6.)).child(
+                        div()
+                            .id("season-menu")
+                            .occlude()
+                            // Eight seasons to a row.
+                            .w(px(8. * 44. + 7. * 6. + 2. * 10.))
+                            .max_h(px(520.))
+                            .overflow_y_scroll()
+                            .p(px(10.))
+                            .rounded(px(16.))
+                            .bg(MENU)
+                            .shadow_lg()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.season_menu = false;
+                                cx.notify();
+                            }))
+                            .child(div().px(px(2.)).pb(px(8.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT3).child(format!("{} SEASONS", seasons.iter().filter(|s| **s != 0).count())))
+                            .child(div().flex().flex_wrap().gap(px(6.)).children(tiles))
+                            .children(specials),
+                    ),
+                ),
+            )
+            .with_priority(2)
+        });
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(self.season_step("season-before", "back", before, cx))
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        div()
+                            .id("season-chosen")
+                            .h(px(32.))
+                            .pl(px(12.))
+                            .pr(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(10.))
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(ACCENT)
+                            .text_color(ON_ACCENT)
+                            .child(chosen.map(season_label).unwrap_or_default())
+                            .child(ui::icon("down", 14., ON_ACCENT))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.season_menu = !this.season_menu;
+                                cx.notify();
+                            })),
+                    )
+                    .children(menu),
+            )
+            .child(self.season_step("season-after", "chevron-right", after, cx))
+            .into_any_element()
+    }
+
+    /// The arrow to the season before or after, faded when there is none.
+    fn season_step(&self, id: &'static str, icon: &'static str, to: Option<i64>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .size(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(10.))
+            .bg(CHIP)
+            .when_some(to, |d, season| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(CHIP_HOVER))
+                    .tooltip(ui::tooltip(season_label(season)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose_season(season, cx)))
+            })
+            .when(to.is_none(), |d| d.opacity(0.35))
+            .child(ui::icon(icon, 16., TEXT))
     }
 
     /// The chosen episode, above its streams, with the way back to the list.
