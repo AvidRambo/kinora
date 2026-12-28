@@ -20,6 +20,8 @@ use crate::{
 pub enum DetailsEvent {
     Back,
     Play(PlayRequest),
+    /// The first torrent, and its addon: to be asked about before it plays.
+    AskTorrents(Stream, Option<String>),
 }
 
 #[derive(Clone)]
@@ -318,7 +320,7 @@ impl Details {
                 Some(found) => Some(found),
                 None if done => {
                     let same = pick.addon.as_ref().and_then(|a| self.find_stream(|_, addon| addon == a));
-                    same.or_else(|| self.find_stream(|_, _| true))
+                    same.or_else(|| self.first_stream())
                 }
                 None => None,
             }
@@ -579,7 +581,11 @@ impl Details {
         }
     }
 
-    fn play(&mut self, stream: Stream, addon: Option<String>, cx: &mut Context<Self>) {
+    pub fn play(&mut self, stream: Stream, addon: Option<String>, cx: &mut Context<Self>) {
+        if stream.is_torrent() && !crate::torrent::allowed() {
+            cx.emit(DetailsEvent::AskTorrents(stream, addon));
+            return;
+        }
         let episode = self.episode.clone();
         let start_ms = if self.start_over {
             0
@@ -749,6 +755,7 @@ impl Details {
 
     /// What Play and Resume play: the stream played last, else one of its release (binge group), else its addon's
     /// first, else the first; always of the quality chosen.
+    /// `first_stream` is that last one: a link before any torrent, so a torrent waits until every addon has answered.
     fn resume_stream(&self, cx: &gpui::App) -> Option<(Stream, String)> {
         if let Some(r) = self.remembered(cx) {
             let found = self
@@ -759,13 +766,19 @@ impl Details {
                 return found;
             }
         }
-        self.find_stream(|_, _| true)
+        self.first_stream()
+    }
+
+    fn first_stream(&self) -> Option<(Stream, String)> {
+        let answered = !self.waiting_for_prefetch && self.groups.iter().all(|g| !g.loading);
+        self.find_stream(|s, _| !s.is_torrent()).or_else(|| answered.then(|| self.find_stream(|_, _| true)).flatten())
     }
 
     /// A stream as the addon describes it: its name lines in bold (addon, quality), then its details.
     fn stream_row(&self, group: usize, index: usize, stream: &Stream, cx: &mut Context<Self>) -> AnyElement {
         let name = stream.name.clone().unwrap_or_default();
         let details = stream.details();
+        let torrent = stream.is_torrent();
         let stream = stream.clone();
         let addon = self.groups.get(group).map(|g| g.addon.clone());
         div()
@@ -786,6 +799,7 @@ impl Details {
             .children(details.lines().filter(|l| !l.trim().is_empty()).map(|line| {
                 div().text_size(px(12.5)).line_height(px(18.)).text_color(TEXT2).child(line.trim().to_string())
             }))
+            .when(torrent, |d| d.child(div().text_size(px(12.5)).line_height(px(18.)).text_color(TEXT3).child("Torrent · from people sharing it")))
             .with_animation(("stream-in", group * 100_000 + index), fade(200), |e, d| e.opacity(d))
             .into_any_element()
     }

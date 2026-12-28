@@ -300,6 +300,11 @@ pub struct Stream {
     pub url: Option<String>,
     #[serde(default, rename = "infoHash")]
     pub info_hash: Option<String>,
+    /// Which of the torrent's files it is, and where to find who shares it.
+    #[serde(default, rename = "fileIdx", deserialize_with = "index")]
+    pub file_idx: Option<usize>,
+    #[serde(default, deserialize_with = "strings")]
+    pub sources: Vec<String>,
     #[serde(default, rename = "externalUrl")]
     pub external_url: Option<String>,
     #[serde(default, rename = "behaviorHints")]
@@ -331,7 +336,20 @@ impl Stream {
     }
 
     pub fn is_playable(&self) -> bool {
+        self.has_link() || self.torrent_hash().is_some()
+    }
+
+    /// Played from the people sharing it (src/torrent.rs), for want of a link.
+    pub fn is_torrent(&self) -> bool {
+        !self.has_link() && self.torrent_hash().is_some()
+    }
+
+    fn has_link(&self) -> bool {
         self.url.as_deref().is_some_and(|u| u.starts_with("http"))
+    }
+
+    pub fn torrent_hash(&self) -> Option<String> {
+        self.info_hash.as_deref().map(str::trim).filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_lowercase)
     }
 }
 
@@ -372,6 +390,15 @@ fn videos<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Video>, D::Error> {
             })
         })
         .collect())
+}
+
+/// A number an addon may send as a number, as text, or as nothing.
+fn index<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Number(n) => n.as_u64().map(|n| n as usize),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    })
 }
 
 /// A list an addon may send as a list of strings, a single string, or with stray values in it.

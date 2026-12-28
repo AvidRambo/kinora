@@ -122,6 +122,11 @@ pub struct Player {
     _hide: Option<Task<()>>,
     /// The video's child window on Windows. After mpv, so mpv lets go of it before it goes.
     host: Option<crate::video_host::VideoHost>,
+    /// The torrent being played, when the stream is one; also after mpv, which reads from it. `note` is what to say of
+    /// it while there is no picture.
+    torrent: Option<crate::torrent::Torrent>,
+    note: Option<String>,
+    _torrent: Option<Task<()>>,
 }
 
 impl EventEmitter<PlayerEvent> for Player {}
@@ -306,12 +311,62 @@ impl Player {
             ended: false,
             _next: None,
             host,
+            torrent: None,
+            note: None,
+            _torrent: None,
             _events: events,
             _hide: None,
         };
         player.apply_fit();
         player.show_controls(cx);
+        if player.request.stream.is_torrent() {
+            player.open_torrent(cx);
+        }
         player
+    }
+
+    /// A torrent: who shares it is found first, then its file plays while it downloads. Until there is a picture, and
+    /// when it waits for more, the player says how it is going.
+    fn open_torrent(&mut self, cx: &mut Context<Self>) {
+        self.note = Some("Looking for people sharing this…".into());
+        let stream = self.request.stream.clone();
+        self._torrent = Some(cx.spawn(async move |this, cx| {
+            let opened = crate::torrent::open(stream).await;
+            let playing = this.update(cx, |this, cx| {
+                cx.notify();
+                match opened {
+                    Ok(torrent) => {
+                        this.mpv.serve("torrent", torrent.opener());
+                        this.mpv.command_async(&["loadfile", "torrent://file"]);
+                        this.torrent = Some(torrent);
+                        true
+                    }
+                    Err(error) => {
+                        log::warn!("torrents: {error:#}");
+                        this.error = Some(error.to_string());
+                        false
+                    }
+                }
+            });
+            if !playing.unwrap_or(false) {
+                return;
+            }
+            loop {
+                let told = this.update(cx, |this, cx| {
+                    if (this.buffering || !this.loaded)
+                        && let Some(torrent) = &this.torrent
+                    {
+                        let (speed, people) = torrent.speed();
+                        this.note = Some(format!("Loading… {speed:.1} MB/s from {people} {}", if people == 1 { "person" } else { "people" }));
+                        cx.notify();
+                    }
+                });
+                if told.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        }));
     }
 
     fn drain(&mut self, cx: &mut Context<Self>) {
@@ -1132,7 +1187,7 @@ impl Render for Player {
                         .bg(SCRIM)
                         .text_size(px(15.))
                         .text_color(if self.error.is_some() { DANGER } else { TEXT })
-                        .child(self.error.clone().unwrap_or_else(|| "Loading…".into())),
+                        .child(self.error.clone().or_else(|| self.note.clone()).unwrap_or_else(|| "Loading…".into())),
                 )
         });
 

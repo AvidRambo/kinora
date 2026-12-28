@@ -4,6 +4,7 @@
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     ptr::NonNull,
+    sync::Mutex,
 };
 
 #[repr(C)]
@@ -27,6 +28,36 @@ struct RawEndFile {
     error: c_int,
 }
 
+/// mpv/stream_cb.h: how mpv reads a file that the app has.
+#[repr(C)]
+struct RawStream {
+    cookie: *mut c_void,
+    read: Option<extern "C" fn(*mut c_void, *mut c_char, u64) -> i64>,
+    seek: Option<extern "C" fn(*mut c_void, i64) -> i64>,
+    size: Option<extern "C" fn(*mut c_void) -> i64>,
+    close: Option<extern "C" fn(*mut c_void)>,
+    cancel: Option<extern "C" fn(*mut c_void)>,
+}
+
+/// A file mpv reads from Kinora and not from a link. Called on mpv's own threads, where waiting is fine.
+pub trait Source: Send {
+    /// Fills the start of `buf` once there is something, and says how much: 0 at the end, None when there is no more
+    /// to be had (it failed, or was cancelled).
+    fn read(&mut self, buf: &mut [u8]) -> Option<usize>;
+    fn seek(&mut self, to: u64) -> bool;
+    fn size(&self) -> u64;
+}
+
+/// Opens a Source, with what cancels it: called from another thread, while a read waits.
+pub type Open = Box<dyn Fn() -> Option<(Box<dyn Source>, Box<dyn Fn() + Send + Sync>)> + Send + Sync>;
+
+struct Opened {
+    source: Mutex<Box<dyn Source>>,
+    cancel: Box<dyn Fn() + Send + Sync>,
+}
+
+const LOADING_FAILED: c_int = -13;
+
 pub const FORMAT_STRING: c_int = 1;
 pub const FORMAT_FLAG: c_int = 3;
 pub const FORMAT_DOUBLE: c_int = 5;
@@ -45,7 +76,12 @@ unsafe extern "C" {
     fn mpv_wait_event(ctx: *mut c_void, timeout: f64) -> *mut RawEvent;
     fn mpv_set_wakeup_callback(ctx: *mut c_void, cb: Option<extern "C" fn(*mut c_void)>, d: *mut c_void);
     fn mpv_error_string(error: c_int) -> *const c_char;
-
+    fn mpv_stream_cb_add_ro(
+        ctx: *mut c_void,
+        protocol: *const c_char,
+        data: *mut c_void,
+        open: extern "C" fn(*mut c_void, *mut c_char, *mut RawStream) -> c_int,
+    ) -> c_int;
 }
 
 #[cfg(target_os = "macos")]
@@ -103,13 +139,17 @@ pub enum Value {
 pub struct Mpv {
     handle: NonNull<c_void>,
     view: Option<NonNull<c_void>>,
+    /// What `serve` was given: mpv calls it until it ends, and these go after that (see Drop). Boxed twice, so the
+    /// address mpv has stays the same.
+    #[allow(clippy::vec_box)]
+    served: Vec<Box<Open>>,
 }
 
 impl Mpv {
     pub fn new(options: &[(&str, &str)]) -> anyhow::Result<Mpv> {
         // SAFETY: mpv_create has no preconditions; a null return is checked.
         let handle = NonNull::new(unsafe { mpv_create() }).ok_or_else(|| anyhow::anyhow!("libmpv did not start"))?;
-        let mpv = Mpv { handle, view: None };
+        let mpv = Mpv { handle, view: None, served: Vec::new() };
         for (name, value) in options {
             mpv.set_option(name, value);
         }
@@ -172,6 +212,53 @@ impl Mpv {
         ptrs.push(std::ptr::null());
         // SAFETY: as command; mpv copies the arguments.
         unsafe { mpv_command_async(self.handle.as_ptr(), 0, ptrs.as_mut_ptr()) };
+    }
+
+    /// From now on, links that start with `protocol`:// are read from what `open` opens.
+    pub fn serve(&mut self, protocol: &str, open: Open) {
+        extern "C" fn opened(data: *mut c_void, _: *mut c_char, stream: *mut RawStream) -> c_int {
+            // SAFETY: data is a box in `served`, which outlives the player.
+            let open = unsafe { &*(data as *const Open) };
+            let Some((source, cancel)) = open() else { return LOADING_FAILED };
+            let cookie = Box::into_raw(Box::new(Opened { source: Mutex::new(source), cancel }));
+            // SAFETY: mpv gives a struct of its own to fill.
+            unsafe {
+                *stream = RawStream {
+                    cookie: cookie.cast(),
+                    read: Some(read),
+                    seek: Some(seek),
+                    size: Some(size),
+                    close: Some(close),
+                    cancel: Some(cancelled),
+                };
+            }
+            0
+        }
+        // SAFETY, for these five: the cookie is the box above, alive until close, which mpv calls once and last.
+        extern "C" fn read(cookie: *mut c_void, buf: *mut c_char, len: u64) -> i64 {
+            let opened = unsafe { &*(cookie as *const Opened) };
+            // SAFETY: mpv's buffer, of that length, ours for the call.
+            let buf = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), len as usize) };
+            opened.source.lock().unwrap().read(buf).map_or(-1, |n| n as i64)
+        }
+        extern "C" fn seek(cookie: *mut c_void, to: i64) -> i64 {
+            let opened = unsafe { &*(cookie as *const Opened) };
+            if to >= 0 && opened.source.lock().unwrap().seek(to as u64) { to } else { LOADING_FAILED as i64 }
+        }
+        extern "C" fn size(cookie: *mut c_void) -> i64 {
+            unsafe { &*(cookie as *const Opened) }.source.lock().unwrap().size() as i64
+        }
+        extern "C" fn cancelled(cookie: *mut c_void) {
+            (unsafe { &*(cookie as *const Opened) }.cancel)()
+        }
+        extern "C" fn close(cookie: *mut c_void) {
+            drop(unsafe { Box::from_raw(cookie as *mut Opened) })
+        }
+        let open = Box::new(open);
+        let name = cstr(protocol);
+        // SAFETY: the name lives through the call, and `open` is kept until the player has ended.
+        unsafe { mpv_stream_cb_add_ro(self.handle.as_ptr(), name.as_ptr(), (&raw const *open).cast_mut().cast(), opened) };
+        self.served.push(open);
     }
 
     pub fn observe(&self, name: &str, format: c_int) {
@@ -265,4 +352,54 @@ fn cstr(s: &str) -> CString {
 fn error_string(error: c_int) -> String {
     // SAFETY: mpv returns a static string for any code.
     unsafe { CStr::from_ptr(mpv_error_string(error)).to_string_lossy().into_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::mpsc::{Receiver, channel},
+        time::{Duration, Instant},
+    };
+
+    /// A file whose data never comes, as a torrent's when everyone sharing it has left.
+    struct Stuck(Receiver<()>);
+
+    impl Source for Stuck {
+        fn read(&mut self, _: &mut [u8]) -> Option<usize> {
+            let _ = self.0.recv();
+            None
+        }
+        fn seek(&mut self, _: u64) -> bool {
+            true
+        }
+        fn size(&self) -> u64 {
+            1 << 30
+        }
+    }
+
+    /// Closing the player must not wait for data that may never come: it would freeze the window.
+    #[test]
+    fn closes_while_a_read_waits() {
+        let mut mpv = Mpv::new(&[("vo", "null"), ("ao", "null"), ("idle", "yes"), ("terminal", "no")]).unwrap();
+        let (asked, opened) = channel();
+        let asked = Mutex::new(asked);
+        mpv.serve(
+            "stuck",
+            Box::new(move || {
+                let (cancel, cancelled) = channel();
+                let cancel = Mutex::new(cancel);
+                let _ = asked.lock().unwrap().send(());
+                Some((Box::new(Stuck(cancelled)), Box::new(move || {
+                    let _ = cancel.lock().unwrap().send(());
+                })))
+            }),
+        );
+        mpv.command_async(&["loadfile", "stuck://file"]);
+        opened.recv_timeout(Duration::from_secs(10)).expect("mpv opens it");
+        std::thread::sleep(Duration::from_millis(300));
+        let began = Instant::now();
+        drop(mpv);
+        assert!(began.elapsed() < Duration::from_secs(3), "closing took {:?}", began.elapsed());
+    }
 }

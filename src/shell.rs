@@ -29,6 +29,12 @@ enum Page {
     Settings,
 }
 
+/// What waits for a yes to torrents: a stream (and its addon), or only the setting.
+enum Asking {
+    Play(crate::addon::Stream, Option<String>),
+    TurnOn,
+}
+
 /// The actions sheet a right click opens on a title.
 struct Sheet {
     preview: MetaPreview,
@@ -74,6 +80,7 @@ pub struct Shell {
     /// The review is on screen (not under the player): its trailer may play.
     reviewing: bool,
     sheet: Option<Sheet>,
+    asking: Option<Asking>,
     /// The window's background is transparent (Windows, while the video plays under it).
     see_through: bool,
     _subscriptions: Vec<Subscription>,
@@ -121,7 +128,12 @@ impl Shell {
                 id: String::new(),
                 kind: "movie".into(),
                 title: "Kinora".into(),
-                stream: crate::addon::Stream { url: Some(url), ..Default::default() },
+                // A torrent's hash plays too.
+                stream: if url.contains("://") {
+                    crate::addon::Stream { url: Some(url), ..Default::default() }
+                } else {
+                    crate::addon::Stream { info_hash: Some(url), ..Default::default() }
+                },
                 subtitles: Vec::new(),
                 start_ms: 0,
                 art: None,
@@ -165,6 +177,7 @@ impl Shell {
             review_open: false,
             reviewing: false,
             sheet: None,
+            asking: None,
             see_through: false,
             _subscriptions: subscriptions,
         }
@@ -177,6 +190,10 @@ impl Shell {
         cx.subscribe_in(&details, window, |this, _, event, window, cx| match event {
             DetailsEvent::Back => this.go_back(&GoBack, window, cx),
             DetailsEvent::Play(request) => this.play_request(request, window, cx),
+            DetailsEvent::AskTorrents(stream, addon) => {
+                this.asking = Some(Asking::Play(stream.clone(), addon.clone()));
+                cx.notify();
+            }
         })
         .detach();
         self.go_to(self.page, Some(details), cx);
@@ -303,6 +320,16 @@ impl Shell {
             return;
         }
         let key = keystroke.key.as_str();
+        if self.asking.is_some() {
+            match key {
+                "enter" => self.accept_torrents(cx),
+                "escape" => self.asking = None,
+                _ => {}
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if self.sheet.is_some() {
             let count = self.sheet_actions(cx).len();
             match key {
@@ -793,6 +820,73 @@ impl Shell {
         )
     }
 
+    /// Torrents turned on; the stream that was asked about plays.
+    fn accept_torrents(&mut self, cx: &mut Context<Self>) {
+        crate::torrent::allow(true);
+        if let Some(Asking::Play(stream, addon)) = self.asking.take()
+            && let Some(details) = self.details.clone()
+        {
+            details.update(cx, |d, cx| d.play(stream, addon, cx));
+        }
+        cx.notify();
+    }
+
+    /// Asked once, before the first torrent (or when they are turned on in Settings): what playing one means.
+    fn asking_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let asking = self.asking.as_ref()?;
+        let accept = if matches!(asking, Asking::Play(..)) { "Play" } else { "Turn on" };
+        let line = |text: &'static str| div().text_size(px(15.)).line_height(px(22.)).text_color(TEXT2).child(text);
+        Some(
+            div()
+                .id("asking")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui::Rgba { r: 0., g: 0., b: 0., a: 0.8 })
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.asking = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("asking-card")
+                        .w(px(440.))
+                        .p(px(26.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .rounded(px(20.))
+                        .bg(MENU)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(TEXT).child("Play torrents?"))
+                        .child(line("A torrent comes from other people's computers. While it plays, they can see your IP address, and your computer sends them the parts it already has."))
+                        .child(line("Play only what you have the right to watch and share. You can turn this off in Settings."))
+                        .child(
+                            div()
+                                .pt(px(8.))
+                                .flex()
+                                .justify_end()
+                                .gap(px(10.))
+                                .child(ui::button("asking-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+                                    this.asking = None;
+                                    cx.notify();
+                                })))
+                                .child(ui::button("asking-accept", accept, true).on_click(cx.listener(|this, _, _, cx| this.accept_torrents(cx)))),
+                        ),
+                )
+                .with_animation(
+                    "asking-in",
+                    gpui::Animation::new(std::time::Duration::from_millis(150)).with_easing(gpui::ease_out_quint()),
+                    |view, delta| view.opacity(delta),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.menu_open = false;
         self.review_open = false;
@@ -1092,6 +1186,22 @@ impl Shell {
                     .child(name)
                     .child(div().text_size(px(13.)).text_color(TEXT3).child(if enabled { "On" } else { "Off" }))
             }))
+            .child(section("TORRENTS"))
+            .child(div().max_w(px(560.)).text_size(px(13.)).line_height(px(19.)).text_color(TEXT3).child(
+                "Some addons offer torrents, which come from other people's computers. While one plays, they can see your IP \
+                 address, and your computer sends them the parts it already has.",
+            ))
+            .child(div().flex().child(if crate::torrent::allowed() {
+                ui::button("torrents", "Turn off", false).on_click(cx.listener(|_, _, _, cx| {
+                    crate::torrent::allow(false);
+                    cx.notify();
+                }))
+            } else {
+                ui::button("torrents", "Turn on", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.asking = Some(Asking::TurnOn);
+                    cx.notify();
+                }))
+            }))
             // What the GPL asks an app to show: that it is free software, under which license, without warranty, and
             // where to read it; and the open-source parts inside, with theirs.
             .child(section("ABOUT"))
@@ -1242,6 +1352,7 @@ impl Render for Shell {
         // Signed out, the sign-in screen is all there is (a player started with KINORA_PLAY plays on).
         if phase == Phase::SignedOut && self.player.is_none() {
             self.details = None;
+            self.asking = None;
             let store = self.store.clone();
             let signin = self.signin.get_or_insert_with(|| cx.new(|cx| SignIn::new(store, window, cx))).clone();
             return root.child(signin).into_any_element();
@@ -1286,6 +1397,7 @@ impl Render for Shell {
         let immersive = self.details.is_some() && !self.menu_open;
         let nav = (!immersive).then(|| self.nav_bar(cx));
         let sheet = self.sheet_view(window, cx);
+        let asking = self.asking_view(cx);
         root.relative().child(
             div()
                 .size_full()
@@ -1319,6 +1431,7 @@ impl Render for Shell {
         .children(review)
         .children(undo)
         .children(sheet)
+        .children(asking)
         .into_any_element()
     }
 }

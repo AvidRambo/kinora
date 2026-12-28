@@ -20,7 +20,7 @@ is heavy:
   around 3,100 files across Android, iOS, TV and desktop.
 - **Three rendering stacks in one window**: Compose (Skia on the JVM) for the UI, OpenGL for mpv's video, and a
   `WKWebView` laid over the video for the player's controls.
-- **A long list of features**: profiles and PINs, Trakt, Simkl, MDBList, Usenet and P2P engines, watch parties,
+- **A long list of features**: profiles and PINs, Trakt, Simkl, MDBList, a Usenet engine, watch parties,
   a speech-recognition model for subtitle sync, a JavaScript plugin runtime, Discord status, crash reporting, a
   controller focus engine, 30+ languages…
 
@@ -48,7 +48,7 @@ Speed is the feature. Every decision here is checked against it:
   controls are real UI drawn over full-quality video, not a web page on top of it.
 - **Your data, your account.** No new account and no new server: it uses the Nuvio account you already have, and
   your addons stay where you configured them.
-- **Few dependencies, each chosen.** GPUI, libmpv, ureq, serde, image. Little else.
+- **Few dependencies, each chosen.** GPUI, libmpv, librqbit, ureq, serde, image. Little else.
 - **Respect the system.** Native text input (accents, dictation), native fullscreen, the title-bar double-click
   setting, and your mouse's back and forward buttons.
 
@@ -65,6 +65,9 @@ Speed is the feature. Every decision here is checked against it:
 - **Continue Watching** and **Library**, synced with your Nuvio account.
 - **A movie's page**, edge to edge: backdrop, logo, facts, Play/Resume, trailer, watched, library, and beside them
   every stream from every addon, filtered by addon and quality.
+- **Torrents**, for addons that offer them instead of links: they play while they download, and what was downloaded is
+  deleted when the player closes. Off until you say yes, the first time you play one: the other people sharing it see
+  your IP address, and your computer sends them the parts it already has.
 - **Library** with All / Movies / Series.
 - **Series**: a series' page lists its seasons and episodes (still, title, air date, watched, how far you got), and
   picks up where you left off ("Resume S2 E6", "Play S2 E7"). Choosing an episode shows its streams. Near the end of an
@@ -237,6 +240,7 @@ Not yet measured: Nuvio's launch time.
 
 - [GPUI](https://github.com/zed-industries/gpui) (Apache-2.0). The text field started as its `input` example.
 - [mpv](https://mpv.io) and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+- [librqbit](https://github.com/ikatson/rqbit) (Apache-2.0), which plays the torrents.
 - Icons: [Lucide](https://lucide.dev) (ISC), in `assets/icons`.
 - Ratings: [IMDb's datasets](https://developer.imdb.com/non-commercial-datasets/), which IMDb offers for personal
   and non-commercial use. Each copy of Kinora downloads them for its own user.

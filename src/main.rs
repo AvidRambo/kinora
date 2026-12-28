@@ -25,6 +25,7 @@ mod signin;
 mod store;
 mod theme;
 mod tonight;
+mod torrent;
 mod update;
 mod ui;
 mod video_host;
@@ -55,6 +56,7 @@ fn main() {
     application().with_assets(ui::Assets).with_quit_mode(QuitMode::LastWindowClosed).run(|cx: &mut App| {
         images::init(cx);
         update::init(cx);
+        torrent::clean();
         // Started bare (cargo run), the process has no bundle to take its icon from.
         if cfg!(debug_assertions) {
             mpv::set_app_icon(include_bytes!("../assets/mac/kinora-icon-256.png"));
